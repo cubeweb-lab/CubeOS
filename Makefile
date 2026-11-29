@@ -140,7 +140,7 @@ run-hdd: hdd
 clean:
 	rm -rf $(BUILD) target $(KERNEL) $(ISO) $(HDD) zig/zig-out zig/.zig-cache
 $(DEMO_DRV): FORCE
-	cd src/apps/demo_drv && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
+	cd src/drivers/demo_drv && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
 		$(CARGO) build -Z build-std=core,compiler_builtins \
 		--target $(TARGET) --release --target-dir ../../../target/apps
 	cp target/apps/$(TARGET)/release/demo_drv $@
