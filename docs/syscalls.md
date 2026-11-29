@@ -51,6 +51,10 @@ Buffers passed to the kernel must be in user address space. The kernel validates
 | 107 | `SYS_NET_TX` | `frame`, `len` | `0` |
 | 108 | `SYS_NET_MAC` | `out` | `0` |
 | 109 | `SYS_UPTIME_MS` | None | Milliseconds |
+| 110 | `SYS_NET_REQUEST` | `cmd`, `len` | `0` |
+| 111 | `SYS_NET_TAKE_REQUEST` | `buf`, `len` | Bytes copied |
+| 112 | `SYS_NET_RESULT` | `line`, `len` | `0` |
+| 113 | `SYS_NET_TAKE_RESULT` | `buf`, `len` | Bytes copied |
 
 Unknown syscall numbers are logged to the serial console as `[SYSCALL] unknown num=N` and return `0`.
 
@@ -272,6 +276,12 @@ The kernel includes a polled Intel 8254x (e1000) driver. `SYS_NET_INIT` probes P
 ## `SYS_UPTIME_MS` (109)
 
 Returns milliseconds since boot from the APIC timer (100 Hz ticks). `smoltcp` uses it as its monotonic clock in `netd`.
+
+## `SYS_NET_REQUEST` (110), `SYS_NET_TAKE_REQUEST` (111), `SYS_NET_RESULT` (112), `SYS_NET_TAKE_RESULT` (113)
+
+A 256-byte request/result mailbox between `csh` and `netd`. `csh` writes a command such as `ping google.com` through `SYS_NET_REQUEST`; `netd` takes it with `SYS_NET_TAKE_REQUEST`, resolves the host with DNS (`10.0.2.3`), sends an ICMP echo, and publishes one result line with `SYS_NET_RESULT`. The result is read and cleared with `SYS_NET_TAKE_RESULT`. Numeric IPv4 hosts skip DNS. Every buffer is validated against the user address range.
+
+`ping <host>` in `csh` waits up to 10 seconds for the result line.
 
 ## Not implemented
 
