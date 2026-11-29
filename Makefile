@@ -18,6 +18,8 @@ SPARKD      := target/apps/$(TARGET)/release/sparkd
 GFXDEMO     := target/apps/$(TARGET)/release/gfxdemo
 KERNEL_LIB  := target/$(TARGET)/release/libcube_core.a
 DEMO_DRV    := target/apps/$(TARGET)/release/demo_drv.drv
+NETD        := target/apps/$(TARGET)/release/netd
+NET_DRV     := target/apps/$(TARGET)/release/net_e1000.drv
 ZIG_OBJ     := zig/zig-out/lib/cube_zig.o
 INFO_IN     := info/*
 
@@ -38,7 +40,7 @@ INFO_OUT      := ::/system/info/
 
 QEMU_FLAGS  := -m 256M -serial stdio -no-reboot -no-shutdown
 
-.PHONY: all kernel csh sparkd gfxdemo demo-drv system-image iso hdd hdd-grub test run run-hdd clean FORCE
+.PHONY: all kernel csh sparkd gfxdemo demo-drv netd net-e1000 system-image iso hdd hdd-grub test run run-hdd clean FORCE
 
 all: kernel csh
 
@@ -49,19 +51,24 @@ csh: $(CSH)
 sparkd: $(SPARKD)
 
 demo-drv: $(DEMO_DRV)
+netd: $(NETD)
+
+net-e1000: $(NET_DRV)
 
 iso: $(ISO)
 
-system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) config/boot.cfg config/startup.cfg
+system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) $(NETD) $(NET_DRV) config/boot.cfg config/startup.cfg
 	rm -rf $(SYSTEM_STAGE)
 	mkdir -p $(SYSTEM_STAGE)/system/kernel $(SYSTEM_STAGE)/system/config $(SYSTEM_STAGE)/system/info $(SYSTEM_STAGE)/system/drivers $(SYSTEM_STAGE)/bin $(SYSTEM_STAGE)/home $(SYSTEM_STAGE)/tmp $(SYSTEM_STAGE)/etc
 	cp $(KERNEL) $(SYSTEM_STAGE)/system/kernel/cubecore_1-0-0-dev.elf
 	cp $(CSH) $(SYSTEM_STAGE)/bin/csh
 	cp $(SPARKD) $(SYSTEM_STAGE)/bin/sparkd
+	cp $(NETD) $(SYSTEM_STAGE)/bin/netd
 	cp $(GFXDEMO) $(SYSTEM_STAGE)/bin/gfxdemo
 	cp config/boot.cfg $(SYSTEM_STAGE)/system/config/boot.cfg
 	cp config/startup.cfg $(SYSTEM_STAGE)/system/config/startup.cfg
 	cp $(DEMO_DRV) $(SYSTEM_STAGE)/system/drivers/demo.drv
+	cp $(NET_DRV) $(SYSTEM_STAGE)/system/drivers/net_e1000.drv
 	cp $(INFO_IN) $(SYSTEM_STAGE)/system/info/
 	truncate -s $(shell expr $(RAMDISK_MB) \* 1048576) $(SYSTEM_RAM_IMG)
 	mke2fs -q -F -t ext4 -b 4096 -L CUBEOS -d $(SYSTEM_STAGE) $(SYSTEM_RAM_IMG)
@@ -144,3 +151,14 @@ $(DEMO_DRV): FORCE
 		$(CARGO) build -Z build-std=core,compiler_builtins \
 		--target $(TARGET) --release --target-dir ../../../target/apps
 	cp target/apps/$(TARGET)/release/demo_drv $@
+
+$(NETD): FORCE
+	cd src/apps/netd && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
+		$(CARGO) build -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem \
+		--target $(TARGET) --release --target-dir ../../../target/apps
+
+$(NET_DRV): FORCE
+	cd src/drivers/net_e1000 && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
+		$(CARGO) build -Z build-std=core,compiler_builtins \
+		--target $(TARGET) --release --target-dir ../../../target/apps
+	cp target/apps/$(TARGET)/release/net_e1000 $@

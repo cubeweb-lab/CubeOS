@@ -1,36 +1,69 @@
-use cube_syscall::net::{NetRingBuffer, RING_SIZE, PACKET_DATA_SIZE};
+#![no_std]
+#![no_main]
 
-const SHARED_ADDR: u64 = 0x4000_0000;
+use cube_syscall as sys;
 
-fn send_packet(data: &[u8]) {
-    unsafe {
-        let buf = &*(SHARED_ADDR as *const NetRingBuffer);
+#[repr(C)]
+struct DrvMeta {
+    magic: [u8; 8],
+    version: u32,
+    abi: u32,
+    flags: u32,
+    name: [u8; 32],
+    description: [u8; 64],
+    reserved: [u8; 12],
+}
 
-        let current_head = buf.head.load(Ordering::Relaxed);
-        let next_head = (current_head + 1) % RING_SIZE as u32;
-        let current_tail = buf.tail.load(Ordering::Acquire);
-
-        // Если буфер полон, дропаем пакет
-        if next_head == current_tail {
-            return;
-        }
-
-        let desc_idx = current_head as usize;
-        let desc = &buf.descriptors[desc_idx];
-
-        // Копируем данные в pool
-        let offset = desc_idx * PACKET_DATA_SIZE;
-        let dst = &mut buf.data_pool[offset..offset + data.len()];
-        dst.copy_from_slice(data);
-
-        // Заполняем дескриптор
-        // Внимание: в реальной жизни нужно использовать UnsafeCell или мутабельный указатель
-        // Так как мы замапили память как Read/Write, мы можем использовать ptr::write
-        core::ptr::write_volatile(&mut buf.descriptors[desc_idx].len, data.len() as u16);
-        core::ptr::write_volatile(&mut buf.descriptors[desc_idx].status, 1); // Ready
-        core::ptr::write_volatile(&mut buf.descriptors[desc_idx].offset, offset as u32);
-
-        // Обновляем head
-        buf.head.store(next_head, Ordering::Release);
+const fn padded<const N: usize>(text: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < text.len() {
+        out[i] = text[i];
+        i += 1;
     }
+    out
+}
+
+#[used]
+#[link_section = ".drvmeta"]
+static META: DrvMeta = DrvMeta {
+    magic: *b"CUBEDRV\0",
+    version: 1,
+    abi: 1,
+    flags: 0,
+    name: padded(b"net_e1000"),
+    description: padded(b"Intel 8254x polled network driver"),
+    reserved: [0; 12],
+};
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    sys::write(sys::STDOUT, b"[net_e1000] probing PCI\n");
+    if !sys::net::init() {
+        sys::write(sys::STDERR, b"[net_e1000] no e1000 controller\n");
+        sys::exit(1);
+    }
+    if let Some(mac) = sys::net::mac() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [0u8; 17];
+        for (i, byte) in mac.iter().enumerate() {
+            if i > 0 {
+                text[i * 3 - 1] = b':';
+            }
+            text[i * 3] = HEX[(byte >> 4) as usize];
+            text[i * 3 + 1] = HEX[(byte & 0xF) as usize];
+        }
+        text[16] = b'\n';
+        sys::write(sys::STDOUT, b"[net_e1000] MAC ");
+        sys::write(sys::STDOUT, &text);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    sys::write(sys::STDERR, b"[net_e1000] panic\n");
+    sys::exit(1)
 }

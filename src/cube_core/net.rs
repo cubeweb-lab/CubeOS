@@ -114,7 +114,7 @@ unsafe fn read_reg(offset: u32) -> u32 {
     if IO_BASE != 0 {
         inl(IO_BASE + offset as u16)
     } else {
-        core::ptr::read_volatile((MMIO_BASE + offset as u64) as *const u32)
+        core::ptr::read_volatile(memory::phys_to_virt(MMIO_BASE + offset as u64) as *const u32)
     }
 }
 
@@ -122,7 +122,7 @@ unsafe fn write_reg(offset: u32, value: u32) {
     if IO_BASE != 0 {
         outl(IO_BASE + offset as u16, value)
     } else {
-        core::ptr::write_volatile((MMIO_BASE + offset as u64) as *mut u32, value)
+        core::ptr::write_volatile(memory::phys_to_virt(MMIO_BASE + offset as u64) as *mut u32, value)
     }
 }
 

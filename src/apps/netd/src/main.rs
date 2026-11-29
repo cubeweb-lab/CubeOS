@@ -2,23 +2,53 @@
 #![no_main]
 
 use cube_syscall as sys;
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::phy::{DeviceCapabilities, Medium};
+use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
-use cube_syscall::net::{NetRingBuffer, RING_SIZE, PACKET_DATA_SIZE};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 
-const SHARED_ADDR: u64 = 0x5000_0000;
+struct CubeRx {
+    frame: [u8; 2048],
+    len: usize,
+}
 
-// Заглушка для PHY, пока не настроим Shared Memory с драйвером
+impl RxToken for CubeRx {
+    fn consume<R, F>(mut self, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        f(&mut self.frame[..self.len])
+    }
+}
+
+struct CubeTx;
+
+impl TxToken for CubeTx {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut frame = [0u8; 2048];
+        let result = f(&mut frame[..len]);
+        sys::net::send(&frame[..len]);
+        result
+    }
+}
+
 struct CubePhy;
 
-impl smoltcp::phy::Device for CubePhy {
+impl Device for CubePhy {
     type RxToken<'a> = CubeRx;
     type TxToken<'a> = CubeTx;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        // Тут будем читать из Shared Memory драйвера net_e1000
-        None
+        let mut frame = [0u8; 2048];
+        let len = sys::net::receive(&mut frame);
+        if len == 0 {
+            None
+        } else {
+            Some((CubeRx { frame, len }, CubeTx))
+        }
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -33,86 +63,45 @@ impl smoltcp::phy::Device for CubePhy {
     }
 }
 
-struct CubeRx;
-impl smoltcp::phy::RxToken for CubeRx {
-    fn consume<R, F>(self, _f: F) -> R
-    where F: FnOnce(&[u8]) -> R {
-        unreachable!()
-    }
-}
-
-struct CubeTx;
-impl smoltcp::phy::TxToken for CubeTx {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where F: FnOnce(&mut [u8]) -> R {
-        let mut buf = vec![0u8; len]; // В no_std нужен alloc
-        let result = f(&mut buf);
-        // Тут отправляем buf в Shared Memory драйвера
-        result
-    }
-}
-
-fn poll_driver() {
-    unsafe {
-        let buf = &*(SHARED_ADDR as *const NetRingBuffer);
-
-        let current_tail = buf.tail.load(Ordering::Relaxed);
-        let current_head = buf.head.load(Ordering::Acquire);
-
-        if current_tail == current_head {
-            return; // Нет новых пакетов
-        }
-
-        let desc_idx = current_tail as usize;
-        let desc = &buf.descriptors[desc_idx];
-
-        let len = core::ptr::read_volatile(&desc.len) as usize;
-        let offset = core::ptr::read_volatile(&desc.offset) as usize;
-
-        if len > 0 && len <= PACKET_DATA_SIZE {
-            let packet_data = &buf.data_pool[offset..offset + len];
-
-            // Передаем в smoltcp!
-            // iface.process_packet(packet_data);
-
-            // Освобождаем дескриптор
-            core::ptr::write_volatile(&mut buf.descriptors[desc_idx].status, 0); // Free
-        }
-
-        // Обновляем tail
-        let next_tail = (current_tail + 1) % RING_SIZE as u32;
-        buf.tail.store(next_tail, Ordering::Release);
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    sys::write(sys::STDOUT, b"[netd] Starting Network Daemon...\n");
+    sys::write(sys::STDOUT, b"[netd] starting smoltcp stack\n");
+    if !sys::net::init() {
+        sys::write(sys::STDERR, b"[netd] no e1000 controller\n");
+        sys::exit(1);
+    }
+    let mac = match sys::net::mac() {
+        Some(mac) => mac,
+        None => {
+            sys::write(sys::STDERR, b"[netd] cannot read MAC\n");
+            sys::exit(1);
+        }
+    };
 
-    let mut iface = Interface::new(
-        Config::new(smoltcp::wire::EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])),
-                                   &mut CubePhy,
-                                   Instant::ZERO,
-    );
+    let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    let mut device = CubePhy;
+    let mut iface = Interface::new(config, &mut device, Instant::ZERO);
+    iface.update_ip_addrs(|addrs| {
+        addrs
+            .push(IpCidr::new(
+                IpAddress::v4(10, 0, 2, 15),
+                24,
+            ))
+            .unwrap();
+    });
+    let mut storage = [SocketStorage::EMPTY; 4];
+    let mut sockets = SocketSet::new(&mut storage[..]);
 
-    let mut sockets = SocketSet::new(vec![]);
-
-    sys::write(sys::STDOUT, b"[netd] Stack initialized. Waiting for drivers...\n");
-
+    sys::write(sys::STDOUT, b"[netd] 10.0.2.15/24 ready\n");
     loop {
-        let timestamp = Instant::from_millis(sys::uptime_ms()); // Нужен такой syscall
-
-        // Опрос интерфейса
-        iface.poll(timestamp, &mut CubePhy, &mut sockets);
-
-        // Тут обработка сокетов пользователей (IPC от csh/netsh)
-
+        let now = Instant::from_millis(sys::uptime_ms() as i64);
+        iface.poll(now, &mut device, &mut sockets);
         core::hint::spin_loop();
     }
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    sys::debug("[netd] PANIC!\n");
-    loop {}
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    sys::write(sys::STDERR, b"[netd] panic\n");
+    sys::exit(1)
 }
