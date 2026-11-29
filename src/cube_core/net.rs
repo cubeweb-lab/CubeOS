@@ -8,19 +8,23 @@ const PCI_VENDOR_INTEL: u16 = 0x8086;
 const PCI_DEVICE_E1000: u16 = 0x100E;
 
 const CTRL: u32 = 0x0000;
-const CTRL_RESET: u32 = 1 << 3;
+const CTRL_RESET: u32 = 1 << 26;
 const RXCTL: u32 = 0x0100;
 const RXCTL_ENABLE: u32 = 1 << 1;
+const RXCTL_BAM: u32 = 1 << 15;
+const RXCTL_UPE: u32 = 1 << 3;
+const RXCTL_MPE: u32 = 1 << 4;
 const RXCONFIG: u32 = 0x0110;
 const TXCTL: u32 = 0x0400;
-const TXCTL_ENABLE: u32 = 1 << 0;
+const TXCTL_PSP: u32 = 1 << 3;
+const TXCTL_ENABLE: u32 = 1 << 1;
 const TXCONFIG: u32 = 0x0410;
 const IMC: u32 = 0x00D8;
-const RDBAL: u32 = 0x1800;
-const RDBAH: u32 = 0x1804;
-const RDLEN: u32 = 0x1808;
-const RDH: u32 = 0x1810;
-const RDT: u32 = 0x1818;
+const RDBAL: u32 = 0x2800;
+const RDBAH: u32 = 0x2804;
+const RDLEN: u32 = 0x2808;
+const RDH: u32 = 0x2810;
+const RDT: u32 = 0x2818;
 const TDBAL: u32 = 0x3800;
 const TDBAH: u32 = 0x3804;
 const TDLEN: u32 = 0x3808;
@@ -34,7 +38,7 @@ const STATUS: u32 = 0x0008;
 const RING: usize = 32;
 const PACKET: usize = 2048;
 const DD: u8 = 1;
-const EOP: u8 = 1;
+const EOP: u8 = 1 | 8; // EOP | RS (report status)
 
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
@@ -202,7 +206,7 @@ unsafe fn init_locked() -> bool {
     write_reg(RDH, 0);
     write_reg(RDT, (RING - 1) as u32);
     write_reg(RXCONFIG, 0);
-    write_reg(RXCTL, RXCTL_ENABLE);
+    write_reg(RXCTL, RXCTL_ENABLE | RXCTL_BAM | RXCTL_UPE | RXCTL_MPE);
 
     write_reg(TDBAL, tx_base as u32);
     write_reg(TDBAH, (tx_base >> 32) as u32);
@@ -210,7 +214,7 @@ unsafe fn init_locked() -> bool {
     write_reg(TDH, 0);
     write_reg(TDT, 0);
     write_reg(TXCONFIG, 0);
-    write_reg(TXCTL, TXCTL_ENABLE);
+    write_reg(TXCTL, TXCTL_ENABLE | TXCTL_PSP);
 
     let lo = read_reg(RAR0_LO);
     let hi = read_reg(RAR0_HI);
