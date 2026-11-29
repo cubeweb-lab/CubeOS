@@ -3,6 +3,10 @@ const SYS_NET_INIT: usize = 105;
 const SYS_NET_RX: usize = 106;
 const SYS_NET_TX: usize = 107;
 const SYS_NET_MAC: usize = 108;
+const SYS_NET_REQUEST: usize = 110;
+const SYS_NET_TAKE_REQUEST: usize = 111;
+const SYS_NET_RESULT: usize = 112;
+const SYS_NET_TAKE_RESULT: usize = 113;
 
 pub const PACKET_SIZE: usize = 2048;
 
@@ -82,4 +86,24 @@ pub fn mac() -> Option<[u8; 6]> {
         return None;
     }
     Some(out)
+}
+
+/// Queues a command (for example `ping <host>`) for netd.
+pub fn request(cmd: &[u8]) -> bool {
+    syscall2(SYS_NET_REQUEST, cmd.as_ptr() as usize, cmd.len()) == 0
+}
+
+/// Takes a pending command in netd.
+pub fn take_request(buf: &mut [u8]) -> usize {
+    syscall2(SYS_NET_TAKE_REQUEST, buf.as_mut_ptr() as usize, buf.len())
+}
+
+/// Publishes a result line from netd.
+pub fn publish_result(data: &[u8]) -> bool {
+    syscall2(SYS_NET_RESULT, data.as_ptr() as usize, data.len()) == 0
+}
+
+/// Takes a result line in csh.
+pub fn take_result(buf: &mut [u8]) -> usize {
+    syscall2(SYS_NET_TAKE_RESULT, buf.as_mut_ptr() as usize, buf.len())
 }

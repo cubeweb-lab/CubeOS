@@ -31,6 +31,10 @@ pub const SYS_NET_RX:   u64 = 106;
 pub const SYS_NET_TX:   u64 = 107;
 pub const SYS_NET_MAC:  u64 = 108;
 pub const SYS_UPTIME_MS: u64 = 109;
+pub const SYS_NET_REQUEST: u64 = 110;
+pub const SYS_NET_TAKE_REQUEST: u64 = 111;
+pub const SYS_NET_RESULT: u64 = 112;
+pub const SYS_NET_TAKE_RESULT: u64 = 113;
 
 // open() flags
 const O_WRONLY:    u64 = 0o1;
@@ -775,6 +779,33 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
         }
         SYS_UPTIME_MS => crate::uptime::ticks() * (1000 / crate::uptime::TICK_HZ),
+        SYS_NET_REQUEST | SYS_NET_RESULT => {
+            if a1 == 0 || a2 == 0 || a2 as usize > crate::net::IPC_BUFFER_SIZE
+                || !user_range_ok(a1, a2 as usize)
+            {
+                return u64::MAX;
+            }
+            let data = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2 as usize) };
+            let ok = if num == SYS_NET_REQUEST {
+                crate::net::set_request(data)
+            } else {
+                crate::net::set_result(data)
+            };
+            if ok { 0 } else { u64::MAX }
+        }
+        SYS_NET_TAKE_REQUEST | SYS_NET_TAKE_RESULT => {
+            if a1 == 0 || a2 == 0 || a2 as usize > crate::net::IPC_BUFFER_SIZE
+                || !user_range_ok(a1, a2 as usize)
+            {
+                return u64::MAX;
+            }
+            let out = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, a2 as usize) };
+            if num == SYS_NET_TAKE_REQUEST {
+                crate::net::take_request(out) as u64
+            } else {
+                crate::net::take_result(out) as u64
+            }
+        }
         _ => {
             crate::serial::send_string("[SYSCALL] unknown num=");
             print_u64(num);

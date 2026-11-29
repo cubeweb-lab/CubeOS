@@ -306,3 +306,65 @@ pub fn send(frame: &[u8]) -> bool {
     LOCK.unlock();
     result
 }
+
+const IPC_SIZE: usize = 256;
+pub const IPC_BUFFER_SIZE: usize = IPC_SIZE;
+
+static mut REQUEST: [u8; IPC_SIZE] = [0; IPC_SIZE];
+static mut REQUEST_LEN: usize = 0;
+static mut RESULT: [u8; IPC_SIZE] = [0; IPC_SIZE];
+static mut RESULT_LEN: usize = 0;
+
+/// Called by csh: queue a command for netd.
+pub fn set_request(data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > IPC_SIZE {
+        return false;
+    }
+    LOCK.lock();
+    unsafe {
+        REQUEST[..data.len()].copy_from_slice(data);
+        REQUEST_LEN = data.len();
+    }
+    LOCK.unlock();
+    true
+}
+
+/// Called by netd: take and clear the pending command.
+pub fn take_request(out: &mut [u8]) -> usize {
+    LOCK.lock();
+    let len = unsafe {
+        let len = REQUEST_LEN.min(out.len());
+        out[..len].copy_from_slice(&REQUEST[..len]);
+        REQUEST_LEN = 0;
+        len
+    };
+    LOCK.unlock();
+    len
+}
+
+/// Called by netd: publish a result line.
+pub fn set_result(data: &[u8]) -> bool {
+    if data.len() > IPC_SIZE {
+        return false;
+    }
+    LOCK.lock();
+    unsafe {
+        RESULT[..data.len()].copy_from_slice(data);
+        RESULT_LEN = data.len();
+    }
+    LOCK.unlock();
+    true
+}
+
+/// Called by csh: take and clear the result.
+pub fn take_result(out: &mut [u8]) -> usize {
+    LOCK.lock();
+    let len = unsafe {
+        let len = RESULT_LEN.min(out.len());
+        out[..len].copy_from_slice(&RESULT[..len]);
+        RESULT_LEN = 0;
+        len
+    };
+    LOCK.unlock();
+    len
+}
