@@ -371,6 +371,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 // FIXME: validate a2/a3 with user_range_ok first; otherwise a
                 // bad pointer can make the kernel read and echo kernel memory.
                 let ptr = a2 as *const u8;
+                let _guard = crate::sync::CONSOLE_LOCK.lock();
                 for i in 0..a3 as usize {
                     let byte = unsafe { *ptr.add(i) };
                     crate::serial::send_byte(byte);
@@ -397,6 +398,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                         if let Some(ch) = key_to_ascii(sc) {
                             unsafe { *buf.add(n) = ch; }
                             n += 1;
+                            let _guard = crate::sync::CONSOLE_LOCK.lock();
                             unsafe { crate::serial::send_byte(ch); }
                             crate::vesa_log::console_putc(ch);
                             if ch == b'\n' { break; }
