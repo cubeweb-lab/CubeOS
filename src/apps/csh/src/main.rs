@@ -43,7 +43,7 @@ fn read_line(buf: &mut [u8; MAX_LINE]) -> usize {
             continue;
         }
         match b[0] {
-            b'\n' => return len,
+            b'\n' | b'\r' => return len,
             0x08 => {
                 if len > 0 {
                     len -= 1;

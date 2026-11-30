@@ -238,6 +238,7 @@ fn print_u64(mut n: u64) {
 
 fn scancode_to_ascii(sc: u8) -> Option<u8> {
     if sc & 0x80 != 0 { return None; }
+    if sc == 0x5A { return Some(b'\n'); }
     const MAP: [u8; 0x3A] = [
         0, 0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0',
         b'-', b'=', 0, 0,
