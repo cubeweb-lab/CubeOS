@@ -124,10 +124,11 @@ pub fn ioapic_set_irq(irq: u8, vector: u8, dest_cpu: u8) {
     }
 }
 
-/// Замаскировать все линии 8259 PIC. Вызывать после ioapic_set_irq.
+/// Mask the PIC except IRQ1 (keyboard), so the keyboard works whether the
+/// firmware wires it to the IO APIC or the legacy PIC.
 pub fn pic_disable() {
     unsafe {
-        asm!("out 0x21, al", in("al") 0xFFu8);
+        asm!("out 0x21, al", in("al") 0xFEu8);
         asm!("out 0xA1, al", in("al") 0xFFu8);
     }
 }
