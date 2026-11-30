@@ -18,6 +18,11 @@ pub const SYS_FB_MAP:   usize = 101;
 pub const SYS_LOAD_DRIVER: usize = 102;
 pub const SYS_DRIVER_COUNT: usize = 103;
 pub const SYS_DRIVER_INFO: usize = 104;
+pub const SYS_UPTIME_MS: usize = 109;
+pub const SYS_NET_REQUEST: usize = 110;
+pub const SYS_NET_TAKE_REQUEST: usize = 111;
+pub const SYS_NET_RESULT: usize = 112;
+pub const SYS_NET_TAKE_RESULT: usize = 113;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DriverInfo {

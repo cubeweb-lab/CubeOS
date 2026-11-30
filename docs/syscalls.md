@@ -46,6 +46,15 @@ Buffers passed to the kernel must be in user address space. The kernel validates
 | 102 | `SYS_LOAD_DRIVER` | `path`, `path_len` | New PID |
 | 103 | `SYS_DRIVER_COUNT` | None | Loaded driver count |
 | 104 | `SYS_DRIVER_INFO` | `index`, `out`, `out_len` | `0` |
+| 105 | `SYS_NET_INIT` | None | `0` |
+| 106 | `SYS_NET_RX` | `buf`, `len` | Bytes received |
+| 107 | `SYS_NET_TX` | `frame`, `len` | `0` |
+| 108 | `SYS_NET_MAC` | `out` | `0` |
+| 109 | `SYS_UPTIME_MS` | None | Milliseconds |
+| 110 | `SYS_NET_REQUEST` | `cmd`, `len` | `0` |
+| 111 | `SYS_NET_TAKE_REQUEST` | `buf`, `len` | Bytes copied |
+| 112 | `SYS_NET_RESULT` | `line`, `len` | `0` |
+| 113 | `SYS_NET_TAKE_RESULT` | `buf`, `len` | Bytes copied |
 
 Unknown syscall numbers are logged to the serial console as `[SYSCALL] unknown num=N` and return `0`.
 
@@ -252,6 +261,27 @@ let ok = sys::driver_info(0, &mut info);
 The `.drvmeta` section is a 128-byte `repr(C)` record: `magic` (`"CUBEDRV\0"`), `version` (1), `abi` (1), `flags`, a 32-byte NUL-terminated name, a 64-byte description, and 12 reserved bytes. The driver ELF is an ordinary static executable linked at `0x400000` with `_start` as its entry point.
 
 `SYS_DRIVER_COUNT` returns the number of registered drivers. `SYS_DRIVER_INFO` writes a 48-byte record (`name[32]`, `pid: u64`, `abi: u32`, `flags: u32`, little-endian) into the supplied buffer and returns `0`, or `u64::MAX` when the index is invalid. `SparkD` uses these calls to report loaded modules at boot.
+
+## `SYS_NET_INIT` (105), `SYS_NET_RX` (106), `SYS_NET_TX` (107), `SYS_NET_MAC` (108)
+
+```rust
+sys::net::init();
+let len = sys::net::receive(&mut frame);
+sys::net::send(&reply);
+let mac = sys::net::mac().unwrap();
+```
+
+The kernel includes a polled Intel 8254x (e1000) driver. `SYS_NET_INIT` probes PCI and initializes the descriptor rings; it is safe to call again (it resets the controller). `SYS_NET_RX` copies one received Ethernet frame into the supplied buffer (at most 2048 bytes) and returns its length, or `0` when the ring is empty. `SYS_NET_TX` queues one frame and returns `0`, or `u64::MAX` when no descriptor is free. `SYS_NET_MAC` writes the six-byte MAC address. Buffers are validated against the user address range.
+
+## `SYS_UPTIME_MS` (109)
+
+Returns milliseconds since boot from the APIC timer (100 Hz ticks). `smoltcp` uses it as its monotonic clock in `netd`.
+
+## `SYS_NET_REQUEST` (110), `SYS_NET_TAKE_REQUEST` (111), `SYS_NET_RESULT` (112), `SYS_NET_TAKE_RESULT` (113)
+
+A 256-byte request/result mailbox between `csh` and `netd`. `csh` writes a command such as `ping google.com` through `SYS_NET_REQUEST`; `netd` takes it with `SYS_NET_TAKE_REQUEST`, resolves the host with DNS (`10.0.2.3`), sends an ICMP echo, and publishes one result line with `SYS_NET_RESULT`. The result is read and cleared with `SYS_NET_TAKE_RESULT`. Numeric IPv4 hosts skip DNS. Every buffer is validated against the user address range.
+
+`ping <host>` in `csh` waits up to 10 seconds for the result line.
 
 ## Not implemented
 

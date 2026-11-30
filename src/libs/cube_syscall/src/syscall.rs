@@ -157,3 +157,7 @@ pub fn exec(args: &[&[u8]]) -> isize {
     }
     syscall2(SYS_EXEC, buf.as_ptr() as usize, pos) as isize
 }
+/// Milliseconds since boot, according to the APIC timer.
+pub fn uptime_ms() -> u64 {
+    syscall0(SYS_UPTIME_MS) as u64
+}

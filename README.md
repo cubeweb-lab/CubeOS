@@ -70,7 +70,13 @@ for y in 0..200 {
 
 `config/boot.cfg` launches `/bin/sparkd` by default. SparkD scans `/system/drivers/*.drv`, loads each module through `SYS_LOAD_DRIVER`, then starts the programs listed in `/system/config/startup.cfg` (`program /path/to/binary`). With no startup config it launches `/bin/csh`.
 
-A `.drv` module is a static ELF executable with a `.drvmeta` section carrying the `CUBEDRV\0` signature, metadata version, ABI version, flags, and a NUL-terminated name. Modules run as user-mode utility tasks; kernel-mode modules are rejected. `src/apps/demo_drv` is a minimal example, built and staged as `/system/drivers/demo.drv` by `make hdd`. See [docs/syscalls.md](docs/syscalls.md) for the syscall ABI.
+A `.drv` module is a static ELF executable with a `.drvmeta` section carrying the `CUBEDRV\0` signature, metadata version, ABI version, flags, and a NUL-terminated name. Modules run as user-mode utility tasks; kernel-mode modules are rejected. `src/drivers/demo_drv` is a minimal example, built and staged as `/system/drivers/demo.drv` by `make hdd`. See [docs/syscalls.md](docs/syscalls.md) for the syscall ABI.
+
+## Network
+
+The kernel includes a polled Intel 8254x (e1000) driver; user programs access it through syscalls (`SYS_NET_INIT/RX/TX/MAC`) rather than touching hardware. `/bin/netd` runs a `smoltcp` stack over those syscalls with a static IP of `10.0.2.15/24` and a default route through `10.0.2.2`; `src/drivers/net_e1000` is a resident `.drv` module that probes the NIC and reports its MAC. Build them with `make netd net-e1000`; they are staged into the image automatically. `SYS_UPTIME_MS` supplies smoltcp's monotonic clock.
+
+From `csh`, run `ping <host>`: it sends a command to `netd` through the 256-byte network mailbox, which resolves the name via DNS (`10.0.2.3`) and sends an ICMP echo. Numeric IPv4 addresses skip DNS. QEMU's user-mode NAT answers pings to the emulated gateway but may block external ICMP; on real hardware it depends on the upstream network.
 
 ## Booting without an ATA controller
 
