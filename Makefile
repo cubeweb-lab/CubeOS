@@ -57,7 +57,7 @@ net-e1000: $(NET_DRV)
 
 iso: $(ISO)
 
-system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) $(NETD) $(NET_DRV) config/boot.cfg config/startup.cfg
+system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) $(NETD) $(NET_DRV) config/boot.cfg config/startup.cfg config/drivers.cfg
 	rm -rf $(SYSTEM_STAGE)
 	mkdir -p $(SYSTEM_STAGE)/system/kernel $(SYSTEM_STAGE)/system/config $(SYSTEM_STAGE)/system/info $(SYSTEM_STAGE)/system/drivers $(SYSTEM_STAGE)/bin $(SYSTEM_STAGE)/home $(SYSTEM_STAGE)/tmp $(SYSTEM_STAGE)/etc
 	cp $(KERNEL) $(SYSTEM_STAGE)/system/kernel/cubecore_1-0-0-dev.elf
@@ -67,6 +67,7 @@ system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) $(NETD) $(NET_DR
 	cp $(GFXDEMO) $(SYSTEM_STAGE)/bin/gfxdemo
 	cp config/boot.cfg $(SYSTEM_STAGE)/system/config/boot.cfg
 	cp config/startup.cfg $(SYSTEM_STAGE)/system/config/startup.cfg
+	cp config/drivers.cfg $(SYSTEM_STAGE)/system/config/drivers.cfg
 	cp $(DEMO_DRV) $(SYSTEM_STAGE)/system/drivers/demo.drv
 	cp $(NET_DRV) $(SYSTEM_STAGE)/system/drivers/net_e1000.drv
 	cp $(INFO_IN) $(SYSTEM_STAGE)/system/info/

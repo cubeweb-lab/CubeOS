@@ -9,6 +9,7 @@ const MAX_LINE: usize = 256;
 const MAX_PATH: usize = 256;
 const MAX_ARGS: usize = 8;
 const DRIVER_DIR: &[u8] = b"/system/drivers";
+const DRIVERS_CFG: &[u8] = b"/system/config/drivers.cfg";
 const STARTUP: &[u8] = b"/system/config/startup.cfg";
 const DT_REG: u8 = 8;
 
@@ -50,10 +51,10 @@ fn write_num(n: u64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[i..]
 }
 
-fn tokenize<'a>(line: &'a str, args: &mut [&'a str; MAX_ARGS]) -> usize {
+fn tokenize<'a>(line: &'a str, args: &mut [&'a str]) -> usize {
     let mut n = 0;
     for token in line.split_ascii_whitespace() {
-        if n == MAX_ARGS {
+        if n >= args.len() { // Используем динамическую длину
             break;
         }
         args[n] = token;
@@ -246,6 +247,65 @@ fn load_startup() {
     }
 }
 
+fn load_configured_drivers() -> bool {
+    let fd = sys::open(DRIVERS_CFG, sys::O_RDONLY);
+    if fd < 0 {
+        err("sparkd: no drivers.cfg found\n");
+        return false;
+    }
+
+    let mut buf = [0u8; 1024];
+    let mut line = [0u8; MAX_LINE];
+    let mut line_len = 0;
+    let mut critical_failed = false;
+
+    loop {
+        let n = sys::read(fd as usize, &mut buf);
+        if n <= 0 { break; }
+
+        for &byte in &buf[..n as usize] {
+            if byte == b'\n' || line_len >= MAX_LINE - 1 {
+                // Парсим строку: "driver <path> [required|optional]"
+                let text = match core::str::from_utf8(&line[..line_len]) {
+                    Ok(t) => t.trim(),
+                    Err(_) => { line_len = 0; continue; }
+                };
+
+                if !text.is_empty() && !text.starts_with('#') {
+                    let mut args = [""; 3];
+                    let argc = tokenize(text, &mut args);
+
+                    if argc >= 2 && args[0] == "driver" {
+                        let path = args[1].as_bytes();
+                        let is_required = argc > 2 && args[2] == "required";
+
+                        out("sparkd: loading ");
+                        emit(path);
+                        if is_required { out(" [REQUIRED]"); }
+                        out("\n");
+
+                        if !load_driver(path) {
+                            if is_required {
+                                err("sparkd: CRITICAL driver failed!\n");
+                                critical_failed = true;
+                            } else {
+                                err("sparkd: optional driver skipped\n");
+                            }
+                        }
+                    }
+                }
+                line_len = 0;
+            } else {
+                line[line_len] = byte;
+                line_len += 1;
+            }
+        }
+    }
+
+    sys::close(fd as usize);
+    !critical_failed // Возвращаем false только если упал критический драйвер
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     out("\nCTK SparkD - CubeOS service daemon.\n");
@@ -253,19 +313,21 @@ pub extern "C" fn _start() -> ! {
     out("Copyright (C) 2026 CubeDev team\n");
     out("License GPLv3+: GNU GPL version 3 or later\n\n");
 
-    out("sparkd: scanning /system/drivers\n");
-    let drivers = scan_drivers();
-    out("sparkd: discovered ");
-    let mut digits = [0u8; 20];
-    emit(write_num(drivers as u64, &mut digits));
-    out(" .drv file(s)\n");
-    report_drivers();
-    out("sparkd: loading startup programs\n");
+    // Загружаем драйверы по конфигу
+    let drivers_ok = load_configured_drivers();
+
+    if !drivers_ok {
+        err("sparkd: SYSTEM HALTED due to critical driver failure\n");
+        // Можно добавить мигание CapsLock или бесконечный цикл
+        loop { core::hint::spin_loop(); }
+    }
+
+    out("sparkd: all critical drivers loaded successfully\n");
+
+    // Запускаем программы из startup.cfg (там уже будет csh)
     load_startup();
 
-    loop {
-        core::hint::spin_loop();
-    }
+    loop { core::hint::spin_loop(); }
 }
 
 #[panic_handler]
