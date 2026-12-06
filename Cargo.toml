@@ -16,6 +16,7 @@ default = ["kernel-normal"]
 kernel-normal = []
 kernel-debug = []
 kernel-backup = []
+nommu = []
 
 [dependencies]
 
