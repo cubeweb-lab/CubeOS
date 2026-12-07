@@ -1,0 +1,12 @@
+[package]
+name = "libm"
+version = "0.1.0"
+edition = "2021"
+authors = ["CubeDev"]
+description = "Freestanding no_std mathematical library for CubeOS"
+
+[dependencies]
+
+[lib]
+crate-type = ["rlib"]
+path = "src/lib.rs"

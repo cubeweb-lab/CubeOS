@@ -7,3 +7,8 @@ edition = "2021"
 name = "cube_core"
 crate-type = ["staticlib"]
 path = "lib.rs"
+
+[dependencies]
+# Математическая библиотека libm (no_std)
+# Редактировал: CubeDev
+libm = { path = "../libs/libm" }
