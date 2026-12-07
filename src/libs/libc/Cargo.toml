@@ -1,0 +1,14 @@
+[package]
+name = "libc"
+version = "0.1.0"
+edition = "2021"
+authors = ["CubeDev"]
+description = "POSIX-oriented C library subset for CubeOS (#![no_std])"
+
+[dependencies]
+cube_syscall = { path = "../cube_syscall" }
+libm = { path = "../libm" }
+
+[lib]
+crate-type = ["rlib"]
+path = "src/lib.rs"

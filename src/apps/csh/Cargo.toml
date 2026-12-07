@@ -5,9 +5,10 @@ edition = "2021"
 
 [dependencies]
 cube_syscall = { path = "../../libs/cube_syscall" }
-# Математическая библиотека libm (no_std)
+# Математическая библиотека libm (no_std) и базовая libc
 # Редактировал: CubeDev
 libm = { path = "../../libs/libm" }
+libc = { path = "../../libs/libc" }
 
 [lib]
 crate-type = ["staticlib"]

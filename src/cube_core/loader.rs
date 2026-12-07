@@ -83,6 +83,7 @@ pub fn exec(ata: &AtaDrive, fs: &FSManager, path: &str) -> bool {
         crate::serial::send_string("[LOADER] Jumping...\n");
 
         crate::vesa_log::console_reset();
+        crate::syscall::reset_process_memory();
         let entry: extern "C" fn(*const KernelApi) = core::mem::transmute(program.entry_point);
         space.activate();
         entry(&KERNEL_API);

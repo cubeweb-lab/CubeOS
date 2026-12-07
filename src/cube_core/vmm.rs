@@ -7,6 +7,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 
+// Границы пользовательской кучи (brk) и области mmap в виртуальном пространстве
+// Редактировал: CubeDev
+pub const USER_HEAP_START: u64 = 0x0000_0100_0000_0000;
+pub const USER_HEAP_LIMIT: u64 = 0x0000_0200_0000_0000;
+pub const USER_MMAP_BASE: u64  = 0x0000_0200_0000_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x0000_0400_0000_0000;
+
 const ENTRIES: usize = 512;
 const TABLE_FLAGS: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
 
@@ -107,6 +114,73 @@ impl AddressSpace {
         invlpg(virt);
         true
     }
+
+    /// Освобождает одну пользовательскую страницу и снимает отображение в текущей таблице
+    /// Редактировал: CubeDev
+    fn unmap_leaf(&mut self, virt: u64) -> bool {
+        if !in_user_range(virt) || virt % PAGE_SIZE != 0 {
+            return false;
+        }
+
+        let mut table = self.pml4;
+        for level in (2..=4).rev() {
+            let entry = read_entry(table, page_table_index(virt, level));
+            if entry & PTE_PRESENT == 0 {
+                return false;
+            }
+            table = entry & PTE_ADDR_MASK;
+        }
+
+        let idx = page_table_index(virt, 1);
+        let leaf = read_entry(table, idx);
+        if leaf & PTE_PRESENT == 0 {
+            return false;
+        }
+
+        write_entry(table, idx, 0);
+        invlpg(virt);
+        memory::free_page(leaf & PTE_ADDR_MASK);
+        true
+    }
+}
+
+
+/// Выделяет и отображает нулевую страницу в текущем пользовательском адресном пространстве
+/// Редактировал: CubeDev
+pub fn map_current_user_zeroed(virt: u64, writable: bool) -> bool {
+    let mut current = AddressSpace {
+        pml4: read_cr3() & PTE_ADDR_MASK,
+    };
+
+    let ok = current.map_user_zeroed(virt, writable).is_some();
+    core::mem::forget(current);
+    ok
+}
+
+
+/// Снимает отображение страницы в текущем пользовательском адресном пространстве
+/// Редактировал: CubeDev
+pub fn unmap_current_user(virt: u64) -> bool {
+    let mut current = AddressSpace {
+        pml4: read_cr3() & PTE_ADDR_MASK,
+    };
+
+    let ok = current.unmap_leaf(virt);
+    core::mem::forget(current);
+    ok
+}
+
+
+/// Проверяет, отображена ли виртуальная страница в текущем пространстве
+/// Редактировал: CubeDev
+pub fn is_current_user_mapped(virt: u64) -> bool {
+    let current = AddressSpace {
+        pml4: read_cr3() & PTE_ADDR_MASK,
+    };
+
+    let mapped = current.translate(virt).is_some();
+    core::mem::forget(current);
+    mapped
 }
 
 fn in_user_range(virt: u64) -> bool {

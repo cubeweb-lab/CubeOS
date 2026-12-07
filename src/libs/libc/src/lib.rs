@@ -1,0 +1,18 @@
+// Базовая POSIX-ориентированная библиотека C (libc) для CubeOS (#![no_std]).
+// Объединяет errno, string, ctype, stdlib (malloc/free поверх mmap), unistd, fcntl/stat, time и stdio.
+// Редактировал: CubeDev
+
+#![no_std]
+#![allow(static_mut_refs)]
+
+pub mod ctype;
+pub mod errno;
+pub mod fcntl;
+pub mod stdio;
+pub mod stdlib;
+pub mod string;
+pub mod time;
+pub mod unistd;
+
+// Реэкспорт математической библиотеки libm как части стандартного окружения C
+pub use libm;

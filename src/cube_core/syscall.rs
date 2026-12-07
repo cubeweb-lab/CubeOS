@@ -12,12 +12,81 @@ pub const SYS_WRITE:    u64 = 1;
 pub const SYS_OPEN:     u64 = 2;
 pub const SYS_CLOSE:    u64 = 3;
 pub const SYS_EXIT:     u64 = 5;
+pub const SYS_LSEEK:    u64 = 8;
+pub const SYS_MMAP:     u64 = 9;
+pub const SYS_MUNMAP:   u64 = 10;
 pub const SYS_GETDENTS: u64 = 11;
 pub const SYS_GETCWD:   u64 = 12;
 pub const SYS_CHDIR:    u64 = 13;
 pub const SYS_MKDIR:    u64 = 14;
+pub const SYS_BRK:      u64 = 15;
+pub const SYS_FCNTL:    u64 = 16;
+pub const SYS_STAT:     u64 = 17;
 pub const SYS_UNLINK:   u64 = 34;
+pub const SYS_NANOSLEEP: u64 = 35;
+pub const SYS_GETPID:   u64 = 39;
+pub const SYS_FSTAT:    u64 = 50;
 pub const SYS_DEBUG:    u64 = 78;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+
+// Коды ошибок POSIX (возвращаются со знаком минус)
+// Редактировал: CubeDev
+const EBADF:  i64 = 9;
+const ENOMEM: i64 = 12;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const ESPIPE: i64 = 29;
+const ENOSYS: i64 = 38;
+
+// Константы для lseek, mmap, fcntl и stat
+// Редактировал: CubeDev
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+
+const PROT_WRITE: u64 = 0x2;
+const MAP_FIXED:  u64 = 0x10;
+const MAP_ANON:   u64 = 0x20;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+
+/// Структура метаданных файла для stat/fstat (совместима с libc)
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct KernelStat {
+    pub st_dev:     u64,
+    pub st_ino:     u64,
+    pub st_mode:    u32,
+    pub st_nlink:   u32,
+    pub st_uid:     u32,
+    pub st_gid:     u32,
+    pub st_size:    u64,
+    pub st_blksize: u64,
+    pub st_blocks:  u64,
+}
+
+/// Структура времени для clock_gettime и nanosleep
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TimeSpec {
+    pub tv_sec:  i64,
+    pub tv_nsec: i64,
+}
+
+#[inline]
+fn err(code: i64) -> u64 {
+    (-code) as u64
+}
 
 // open() flags
 const O_RDONLY:    u64 = 0o0;
@@ -31,6 +100,20 @@ const DT_DIR: u8 = 4;
 
 static mut KERNEL_RSP: u64 = 0;
 static mut USER_RSP:   u64 = 0;
+
+// Указатели кучи (brk) и анонимного mmap текущего процесса
+// Редактировал: CubeDev
+static mut BRK_CUR:   u64 = crate::vmm::USER_HEAP_START;
+static mut MMAP_NEXT: u64 = crate::vmm::USER_MMAP_BASE;
+
+/// Сбрасывает состояние пользовательской кучи и mmap перед запуском нового процесса
+/// Редактировал: CubeDev
+pub fn reset_process_memory() {
+    unsafe {
+        BRK_CUR = crate::vmm::USER_HEAP_START;
+        MMAP_NEXT = crate::vmm::USER_MMAP_BASE;
+    }
+}
 
 // Таблица fd
 const MAX_FD: usize = 16;
@@ -124,7 +207,10 @@ unsafe extern "C" fn syscall_entry() {
         "mov es, ax",
         "pop rax",
 
-        // System V: (num=rdi, a1=rsi, a2=rdx, a3=rcx)
+        // System V: (num=rdi, a1=rsi, a2=rdx, a3=rcx, a4=r8, a5=r9)
+        // Редактировал: CubeDev
+        "mov r9, r8",
+        "mov r8, r10",
         "mov rcx, rdx",
         "mov rdx, rsi",
         "mov rsi, rdi",
@@ -276,7 +362,9 @@ fn scancode_to_ascii(sc: u8) -> Option<u8> {
 // === Главный dispatcher ===
 
 #[no_mangle]
-extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+/*extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {*/
+// Закомментировал: CubeDev
+extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> u64 {
     match num {
         SYS_WRITE => {
             if a1 <= 2 && a2 != 0 && a3 > 0 && a3 <= 0x10000 {
@@ -539,11 +627,300 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 );
             }
         }
+        // Перемещение смещения в открытом файле (lseek)
+        // Редактировал: CubeDev
+        SYS_LSEEK => {
+            let fd = a1 as usize;
+            let offset = a2 as i64;
+            let whence = a3;
+            if fd < 3 {
+                return err(ESPIPE);
+            }
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                match FDS[fd].kind {
+                    FdKind::File { cluster, size, offset: cur_off } => {
+                        let base: i64 = match whence {
+                            SEEK_SET => 0,
+                            SEEK_CUR => cur_off as i64,
+                            SEEK_END => size as i64,
+                            _ => return err(EINVAL),
+                        };
+                        let next = match base.checked_add(offset) {
+                            Some(v) if v >= 0 => v as u32,
+                            _ => return err(EINVAL),
+                        };
+                        FDS[fd].kind = FdKind::File { cluster, size, offset: next };
+                        next as u64
+                    }
+                    FdKind::Dir { .. } => err(EINVAL),
+                    FdKind::Free => err(EBADF),
+                }
+            }
+        }
+        // Управление границей кучи процесса (brk)
+        // Редактировал: CubeDev
+        SYS_BRK => {
+            let new_brk = a1;
+            unsafe {
+                if new_brk == 0 {
+                    return BRK_CUR;
+                }
+                if new_brk < crate::vmm::USER_HEAP_START || new_brk >= crate::vmm::USER_HEAP_LIMIT {
+                    return BRK_CUR;
+                }
+                let page_sz = crate::checks::PAGE_SIZE;
+                let old_end = (BRK_CUR + page_sz - 1) & !(page_sz - 1);
+                let new_end = (new_brk + page_sz - 1) & !(page_sz - 1);
+                if new_end > old_end {
+                    let mut addr = old_end;
+                    while addr < new_end {
+                        if !crate::vmm::map_current_user_zeroed(addr, true) {
+                            return BRK_CUR;
+                        }
+                        addr += page_sz;
+                    }
+                } else if new_end < old_end {
+                    let mut addr = new_end;
+                    while addr < old_end {
+                        crate::vmm::unmap_current_user(addr);
+                        addr += page_sz;
+                    }
+                }
+                BRK_CUR = new_brk;
+                BRK_CUR
+            }
+        }
+        // Анонимное отображение страниц памяти (mmap)
+        // Редактировал: CubeDev
+        SYS_MMAP => {
+            let addr = a1;
+            let len = a2;
+            let prot = a3;
+            let flags = a4;
+            if len == 0 {
+                return err(EINVAL);
+            }
+            if (flags & MAP_ANON) == 0 && addr == 0 {
+                // Разрешаем анонимный mmap по умолчанию для простого выделения памяти
+            }
+            let page_sz = crate::checks::PAGE_SIZE;
+            let pages = (len + page_sz - 1) / page_sz;
+            let writable = (prot & PROT_WRITE) != 0;
+            unsafe {
+                let base = if (flags & MAP_FIXED) != 0 && addr != 0 {
+                    if addr % page_sz != 0 {
+                        return err(EINVAL);
+                    }
+                    addr
+                } else {
+                    let aligned = (MMAP_NEXT + page_sz - 1) & !(page_sz - 1);
+                    if aligned + pages * page_sz >= crate::vmm::USER_MMAP_LIMIT {
+                        return err(ENOMEM);
+                    }
+                    MMAP_NEXT = aligned + pages * page_sz;
+                    aligned
+                };
+                for i in 0..pages {
+                    let va = base + i * page_sz;
+                    if !crate::vmm::is_current_user_mapped(va) {
+                        if !crate::vmm::map_current_user_zeroed(va, writable) {
+                            return err(ENOMEM);
+                        }
+                    }
+                }
+                base
+            }
+        }
+        // Освобождение отображённых страниц памяти (munmap)
+        // Редактировал: CubeDev
+        SYS_MUNMAP => {
+            let addr = a1;
+            let len = a2;
+            let page_sz = crate::checks::PAGE_SIZE;
+            if len == 0 || addr % page_sz != 0 {
+                return err(EINVAL);
+            }
+            let pages = (len + page_sz - 1) / page_sz;
+            for i in 0..pages {
+                crate::vmm::unmap_current_user(addr + i * page_sz);
+            }
+            0
+        }
+        // Метаданные открытого дескриптора (fstat)
+        // Редактировал: CubeDev
+        SYS_FSTAT => {
+            let fd = a1 as usize;
+            let stat_ptr = a2;
+            if stat_ptr == 0 || !is_user_address(stat_ptr) {
+                return err(EFAULT);
+            }
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            let st = if fd < 3 {
+                KernelStat {
+                    st_dev: 0, st_ino: fd as u64, st_mode: S_IFCHR | 0o666,
+                    st_nlink: 1, st_uid: 0, st_gid: 0, st_size: 0,
+                    st_blksize: 4096, st_blocks: 0,
+                }
+            } else {
+                unsafe {
+                    match FDS[fd].kind {
+                        FdKind::File { cluster, size, .. } => KernelStat {
+                            st_dev: 1, st_ino: cluster as u64, st_mode: S_IFREG | 0o644,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_size: size as u64,
+                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512,
+                        },
+                        FdKind::Dir { cluster } => KernelStat {
+                            st_dev: 1, st_ino: cluster as u64, st_mode: S_IFDIR | 0o755,
+                            st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
+                            st_blksize: 4096, st_blocks: 0,
+                        },
+                        FdKind::Free => return err(EBADF),
+                    }
+                }
+            };
+            unsafe { core::ptr::write(stat_ptr as *mut KernelStat, st); }
+            0
+        }
+        // Метаданные файла по пути (stat)
+        // Редактировал: CubeDev
+        SYS_STAT => {
+            if a1 == 0 || a2 == 0 || a3 == 0 || !is_user_address(a3) {
+                return err(EFAULT);
+            }
+            let mut pathbuf = [0u8; 256];
+            let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
+                Some(n) => n,
+                None => return err(EFAULT),
+            };
+            let path = &pathbuf[..pathlen];
+            unsafe {
+                let resolved = match resolve_path(path) {
+                    Some(r) => r,
+                    None => return err(2), // ENOENT
+                };
+                let (dir_cluster, name83) = resolved;
+                let fat = match fs().fat32.as_ref() {
+                    Some(f) => f,
+                    None => return err(5), // EIO
+                };
+                let st = if name83 == *b"           " {
+                    KernelStat {
+                        st_dev: 1, st_ino: dir_cluster as u64, st_mode: S_IFDIR | 0o755,
+                        st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
+                        st_blksize: 4096, st_blocks: 0,
+                    }
+                } else {
+                    let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
+                    let count = fat.list_dir_entries(ata(), dir_cluster, &mut entries);
+                    let mut found: Option<KernelStat> = None;
+                    for j in 0..count {
+                        if entries[j].name == name83 {
+                            found = Some(if entries[j].is_directory() {
+                                KernelStat {
+                                    st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFDIR | 0o755,
+                                    st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
+                                    st_blksize: 4096, st_blocks: 0,
+                                }
+                            } else {
+                                KernelStat {
+                                    st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFREG | 0o644,
+                                    st_nlink: 1, st_uid: 0, st_gid: 0, st_size: entries[j].size as u64,
+                                    st_blksize: 4096, st_blocks: ((entries[j].size as u64) + 511) / 512,
+                                }
+                            });
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(st_val) => st_val,
+                        None => return err(2), // ENOENT
+                    }
+                };
+                core::ptr::write(a3 as *mut KernelStat, st);
+            }
+            0
+        }
+        // Управление флагами дескриптора (fcntl)
+        // Редактировал: CubeDev
+        SYS_FCNTL => {
+            let fd = a1 as usize;
+            let cmd = a2;
+            let arg = a3 as usize;
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                if fd >= 3 {
+                    if let FdKind::Free = FDS[fd].kind {
+                        return err(EBADF);
+                    }
+                }
+                match cmd {
+                    F_DUPFD => {
+                        let start = arg.max(3);
+                        for i in start..MAX_FD {
+                            if let FdKind::Free = FDS[i].kind {
+                                FDS[i].kind = FDS[fd].kind;
+                                return i as u64;
+                            }
+                        }
+                        err(24) // EMFILE
+                    }
+                    F_GETFD | F_GETFL => 0,
+                    F_SETFD | F_SETFL => 0,
+                    _ => err(EINVAL),
+                }
+            }
+        }
+        // Идентификатор текущего процесса (getpid)
+        // Редактировал: CubeDev
+        SYS_GETPID => {
+            crate::sched::current_pid()
+        }
+        // Текущее время по таймеру APIC 100 Hz (clock_gettime)
+        // Редактировал: CubeDev
+        SYS_CLOCK_GETTIME => {
+            let tp_ptr = a2;
+            if tp_ptr == 0 || !is_user_address(tp_ptr) {
+                return err(EFAULT);
+            }
+            let ticks = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let ts = TimeSpec {
+                tv_sec: (ticks / 100) as i64,
+                tv_nsec: ((ticks % 100) * 10_000_000) as i64,
+            };
+            unsafe { core::ptr::write(tp_ptr as *mut TimeSpec, ts); }
+            0
+        }
+        // Пауза выполнения процесса (nanosleep)
+        // Редактировал: CubeDev
+        SYS_NANOSLEEP => {
+            let req_ptr = a1;
+            if req_ptr == 0 || !is_user_address(req_ptr) {
+                return err(EFAULT);
+            }
+            let req = unsafe { core::ptr::read(req_ptr as *const TimeSpec) };
+            if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
+                return err(EINVAL);
+            }
+            let wait_ticks = (req.tv_sec as u64) * 100 + ((req.tv_nsec as u64) + 9_999_999) / 10_000_000;
+            let start = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let target = start + wait_ticks;
+            while crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) < target {
+                unsafe { core::arch::asm!("sti; hlt; cli"); }
+            }
+            0
+        }
         _ => {
             crate::serial::send_string("[SYSCALL] unknown num=");
             print_u64(num);
             crate::serial::send_string("\n");
-            0
+            err(ENOSYS)
         }
     }
 }
