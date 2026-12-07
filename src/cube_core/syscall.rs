@@ -734,6 +734,9 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             crate::serial::send_string("\n[SYSCALL] EXIT, code=");
             print_u64(a1);
             crate::serial::send_string("\n");
+            if crate::sched::current_pid() != 0 {
+                crate::sched::exit_current_with_code(a1 as i32);
+            }
             unsafe {
                 asm!(
                     "mov rsp, {rsp}",

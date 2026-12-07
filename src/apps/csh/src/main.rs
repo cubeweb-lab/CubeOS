@@ -38,6 +38,54 @@ fn out_byte(byte: u8) {
     console_putc(byte);
 }
 
+/// Печатает целое число i64 в консоль и serial
+/// Редактировал: CubeDev
+fn print_i64(mut val: i64) {
+    if val < 0 {
+        out_byte(b'-');
+        val = val.wrapping_neg();
+    }
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    if val == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while val > 0 && idx > 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+    }
+    for &b in &buf[idx..] {
+        out_byte(b);
+    }
+}
+
+/// Печатает число с плавающей точкой с точностью до 4 знаков после запятой
+/// Редактировал: CubeDev
+fn print_f64(val: f64) {
+    if val.is_nan() {
+        serial_print("NaN");
+        return;
+    }
+    let scaled = libm::round(val * 10000.0) as i64;
+    let abs_scaled = if scaled < 0 {
+        out_byte(b'-');
+        scaled.wrapping_neg()
+    } else {
+        scaled
+    };
+    let int_part = abs_scaled / 10000;
+    let frac_part = abs_scaled % 10000;
+    print_i64(int_part);
+    out_byte(b'.');
+    out_byte(b'0' + ((frac_part / 1000) % 10) as u8);
+    out_byte(b'0' + ((frac_part / 100) % 10) as u8);
+    out_byte(b'0' + ((frac_part / 10) % 10) as u8);
+    out_byte(b'0' + (frac_part % 10) as u8);
+}
+
 fn serial_print(s: &str) {
     for byte in s.bytes() {
         if byte == b'\n' {
@@ -144,10 +192,22 @@ pub extern "C" fn _start(api: *const KernelApi) -> ! {
         match cmd {
             "help" => {
                 serial_print("Available commands:\n");
-                serial_print("  help    - show this help\n");
-                serial_print("  echo    - print text\n");
-                serial_print("  clear   - clear screen\n");
-                serial_print("  exit    - exit shell\n");
+                serial_print("  help     - show this help\n");
+                serial_print("  echo     - print text\n");
+                serial_print("  sqrt <n> - compute sqrt(n) via libm\n");
+                serial_print("  clear    - clear screen\n");
+                serial_print("  exit     - exit shell\n");
+                serial_print("\n");
+            }
+            _ if cmd.starts_with("sqrt ") => {
+                // Парсинг аргумента через libc::stdlib::strtol и вычисление через libm::sqrt
+                // Редактировал: CubeDev
+                let arg = cmd[5..].trim();
+                let mut arg_buf = [0u8; 64];
+                let copy_len = arg.len().min(63);
+                arg_buf[..copy_len].copy_from_slice(&arg.as_bytes()[..copy_len]);
+                let num = unsafe { libc::stdlib::strtol(arg_buf.as_ptr(), core::ptr::null_mut(), 10) };
+                print_f64(libm::sqrt(num as f64));
                 serial_print("\n");
             }
             "clear" => {

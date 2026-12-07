@@ -178,8 +178,16 @@ pub fn tick() {
 }
 
 pub fn exit_current() -> ! {
+    exit_current_with_code(0)
+}
+
+
+/// Завершает текущую задачу с сохранением кода возврата для waitpid
+/// Редактировал: CubeDev
+pub fn exit_current_with_code(code: i32) -> ! {
     unsafe {
         let cur = CURRENT.load(Ordering::Relaxed);
+        RQ.tasks[cur].exit_code = code;
         RQ.tasks[cur].state = State::Zombie;
         RQ.tasks[cur].quantum = 0;
     }
