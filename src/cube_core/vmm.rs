@@ -183,6 +183,71 @@ pub fn is_current_user_mapped(virt: u64) -> bool {
     mapped
 }
 
+
+/// Клонирует все пользовательские страницы (слоты PML4 1..512) в новое адресное пространство для fork
+/// Редактировал: CubeDev
+pub fn clone_current_user_space() -> Option<u64> {
+    let src_pml4 = read_cr3() & PTE_ADDR_MASK;
+    let mut dst = AddressSpace::new()?;
+
+    for i4 in 1..ENTRIES {
+        let e4 = read_entry(src_pml4, i4);
+        if e4 & PTE_PRESENT == 0 {
+            continue;
+        }
+        let pdpt = e4 & PTE_ADDR_MASK;
+
+        for i3 in 0..ENTRIES {
+            let e3 = read_entry(pdpt, i3);
+            if e3 & PTE_PRESENT == 0 {
+                continue;
+            }
+            let pd = e3 & PTE_ADDR_MASK;
+
+            for i2 in 0..ENTRIES {
+                let e2 = read_entry(pd, i2);
+                if e2 & PTE_PRESENT == 0 {
+                    continue;
+                }
+                let pt = e2 & PTE_ADDR_MASK;
+
+                for i1 in 0..ENTRIES {
+                    let e1 = read_entry(pt, i1);
+                    if e1 & PTE_PRESENT == 0 {
+                        continue;
+                    }
+                    let virt = ((i4 as u64) << 39)
+                        | ((i3 as u64) << 30)
+                        | ((i2 as u64) << 21)
+                        | ((i1 as u64) << 12);
+                    let src_frame = e1 & PTE_ADDR_MASK;
+                    let writable = (e1 & PTE_WRITABLE) != 0;
+
+                    let dst_frame = match dst.map_user_zeroed(virt, writable) {
+                        Some(f) => f,
+                        None => {
+                            dst.destroy();
+                            return None;
+                        }
+                    };
+
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_frame as *const u8,
+                            dst_frame as *mut u8,
+                            PAGE_SIZE as usize,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let pml4_phys = dst.pml4;
+    core::mem::forget(dst);
+    Some(pml4_phys)
+}
+
 fn in_user_range(virt: u64) -> bool {
     (USER_BASE..USER_LIMIT).contains(&virt)
 }

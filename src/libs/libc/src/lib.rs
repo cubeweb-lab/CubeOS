@@ -8,6 +8,8 @@
 pub mod ctype;
 pub mod errno;
 pub mod fcntl;
+pub mod pthread;
+pub mod signal;
 pub mod stdio;
 pub mod stdlib;
 pub mod string;

@@ -189,3 +189,75 @@ pub fn nanosleep(req: &TimeSpec, rem: Option<&mut TimeSpec>) -> isize {
     };
     syscall2(SYS_NANOSLEEP, req as *const TimeSpec as usize, rem_ptr) as isize
 }
+
+
+pub fn pipe(fds: &mut [i32; 2]) -> isize {
+    syscall1(SYS_PIPE, fds.as_mut_ptr() as usize) as isize
+}
+
+
+pub fn dup(oldfd: usize) -> isize {
+    syscall1(SYS_DUP, oldfd) as isize
+}
+
+
+pub fn dup2(oldfd: usize, newfd: usize) -> isize {
+    syscall2(SYS_DUP2, oldfd, newfd) as isize
+}
+
+
+pub fn getppid() -> isize {
+    syscall0(SYS_GETPPID) as isize
+}
+
+
+pub fn fork() -> isize {
+    syscall0(SYS_FORK) as isize
+}
+
+
+pub fn clone(entry: usize, stack_top: usize) -> isize {
+    syscall2(SYS_CLONE, entry, stack_top) as isize
+}
+
+
+pub fn execve(path: &[u8]) -> isize {
+    syscall2(SYS_EXECVE, path.as_ptr() as usize, path.len()) as isize
+}
+
+
+pub fn waitpid(pid: isize, status: Option<&mut i32>, options: usize) -> isize {
+    let status_ptr = match status {
+        Some(s) => s as *mut i32 as usize,
+        None => 0,
+    };
+    syscall3(SYS_WAIT4, pid as usize, status_ptr, options) as isize
+}
+
+
+pub fn futex(uaddr: *const u32, op: usize, val: u32) -> isize {
+    syscall3(SYS_FUTEX, uaddr as usize, op, val as usize) as isize
+}
+
+
+pub fn kill(pid: usize, sig: u32) -> isize {
+    syscall2(SYS_KILL, pid, sig as usize) as isize
+}
+
+
+pub fn sigaction(sig: u32, handler: usize) -> isize {
+    syscall2(SYS_SIGACTION, sig as usize, handler) as isize
+}
+
+
+pub fn sigprocmask(how: usize, set: Option<&u64>, oldset: Option<&mut u64>) -> isize {
+    let set_ptr = match set {
+        Some(s) => s as *const u64 as usize,
+        None => 0,
+    };
+    let old_ptr = match oldset {
+        Some(o) => o as *mut u64 as usize,
+        None => 0,
+    };
+    syscall3(SYS_SIGPROCMASK, how, set_ptr, old_ptr) as isize
+}

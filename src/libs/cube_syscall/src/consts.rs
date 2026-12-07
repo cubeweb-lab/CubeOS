@@ -13,11 +13,23 @@ pub const SYS_MKDIR:         usize = 14;
 pub const SYS_BRK:           usize = 15;
 pub const SYS_FCNTL:         usize = 16;
 pub const SYS_STAT:          usize = 17;
+pub const SYS_SIGACTION:     usize = 18;
+pub const SYS_SIGPROCMASK:   usize = 19;
+pub const SYS_PIPE:          usize = 22;
+pub const SYS_DUP:           usize = 32;
+pub const SYS_DUP2:          usize = 33;
 pub const SYS_UNLINK:        usize = 34;
 pub const SYS_NANOSLEEP:     usize = 35;
 pub const SYS_GETPID:        usize = 39;
 pub const SYS_FSTAT:         usize = 50;
+pub const SYS_CLONE:         usize = 56;
+pub const SYS_FORK:          usize = 57;
+pub const SYS_EXECVE:        usize = 59;
+pub const SYS_WAIT4:         usize = 61;
+pub const SYS_KILL:          usize = 62;
 pub const SYS_DEBUG:         usize = 78;
+pub const SYS_GETPPID:       usize = 110;
+pub const SYS_FUTEX:         usize = 202;
 pub const SYS_CLOCK_GETTIME: usize = 228;
 
 // Константы защиты и флагов mmap

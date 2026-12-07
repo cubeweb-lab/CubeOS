@@ -147,3 +147,76 @@ pub extern "C" fn usleep(usec: u32) -> i32 {
 pub extern "C" fn _exit(status: i32) -> ! {
     cube_syscall::exit(status as usize)
 }
+
+
+/// Создаёт однонаправленный канал (pipefd[0] — чтение, pipefd[1] — запись)
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn pipe(pipefd: *mut i32) -> i32 {
+    if pipefd.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+
+    let arr = &mut *(pipefd as *mut [i32; 2]);
+    check_syscall(cube_syscall::pipe(arr)) as i32
+}
+
+
+/// Дублирует файловый дескриптор в первый свободный номер
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn dup(oldfd: i32) -> i32 {
+    if oldfd < 0 {
+        set_errno(crate::errno::EBADF);
+        return -1;
+    }
+
+    check_syscall(cube_syscall::dup(oldfd as usize)) as i32
+}
+
+
+/// Дублирует файловый дескриптор `oldfd` в `newfd`
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32 {
+    if oldfd < 0 || newfd < 0 {
+        set_errno(crate::errno::EBADF);
+        return -1;
+    }
+
+    check_syscall(cube_syscall::dup2(oldfd as usize, newfd as usize)) as i32
+}
+
+
+/// Возвращает идентификатор родительского процесса
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn getppid() -> i32 {
+    cube_syscall::getppid() as i32
+}
+
+
+/// Создаёт дочерний процесс (копию текущего адресного пространства)
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn fork() -> i32 {
+    check_syscall(cube_syscall::fork()) as i32
+}
+
+
+/// Заменяет текущий процесс новым исполняемым файлом по пути `path`
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn execv(path: *const u8) -> i32 {
+    if path.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+
+    let len = strlen(path);
+    let slice = core::slice::from_raw_parts(path, len);
+    check_syscall(cube_syscall::execve(slice)) as i32
+}
+
+
+/// Ожидает завершения дочернего процесса
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
+    let st_opt = if status.is_null() { None } else { Some(&mut *status) };
+    check_syscall(cube_syscall::waitpid(pid as isize, st_opt, options as usize)) as i32
+}
