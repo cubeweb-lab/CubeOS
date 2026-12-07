@@ -90,9 +90,13 @@ pub struct KernelStat {
     pub st_nlink:   u32,
     pub st_uid:     u32,
     pub st_gid:     u32,
+    pub st_rdev:    u64,
     pub st_size:    u64,
     pub st_blksize: u64,
     pub st_blocks:  u64,
+    pub st_atime:   i64,
+    pub st_mtime:   i64,
+    pub st_ctime:   i64,
 }
 
 /// Структура времени для clock_gettime и nanosleep
@@ -483,7 +487,15 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                             if ch == b'\n' { break; }
                         }
                     } else {
-                        // Данных нет, выходим. Шелл сам решит, что делать (повторить или отдать квант)
+                        /*// Данных нет, выходим. Шелл сам решит, что делать (повторить или отдать квант)
+                        break;*/
+                        // Закомментировал: CubeDev
+                        // Для POSIX read(0) возврат 0 означает EOF; ждём хотя бы 1 символ
+                        // Редактировал: CubeDev
+                        if n == 0 {
+                            unsafe { asm!("sti; hlt; cli"); }
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -892,26 +904,26 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             let st = if fd < 3 {
                 KernelStat {
                     st_dev: 0, st_ino: fd as u64, st_mode: S_IFCHR | 0o666,
-                    st_nlink: 1, st_uid: 0, st_gid: 0, st_size: 0,
-                    st_blksize: 4096, st_blocks: 0,
+                    st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                    st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                 }
             } else {
                 unsafe {
                     match FDS[fd].kind {
                         FdKind::File { cluster, size, .. } => KernelStat {
                             st_dev: 1, st_ino: cluster as u64, st_mode: S_IFREG | 0o644,
-                            st_nlink: 1, st_uid: 0, st_gid: 0, st_size: size as u64,
-                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
+                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
                         },
                         FdKind::Dir { cluster } => KernelStat {
                             st_dev: 1, st_ino: cluster as u64, st_mode: S_IFDIR | 0o755,
-                            st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
-                            st_blksize: 4096, st_blocks: 0,
+                            st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                         },
                         FdKind::PipeRead(pid) | FdKind::PipeWrite(pid) => KernelStat {
                             st_dev: 0, st_ino: pid as u64, st_mode: 0o010600,
-                            st_nlink: 1, st_uid: 0, st_gid: 0, st_size: 0,
-                            st_blksize: 4096, st_blocks: 0,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                         },
                         FdKind::Free => return err(EBADF),
                     }
@@ -945,8 +957,8 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 let st = if name83 == *b"           " {
                     KernelStat {
                         st_dev: 1, st_ino: dir_cluster as u64, st_mode: S_IFDIR | 0o755,
-                        st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
-                        st_blksize: 4096, st_blocks: 0,
+                        st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                        st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                     }
                 } else {
                     let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
@@ -957,14 +969,14 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                             found = Some(if entries[j].is_directory() {
                                 KernelStat {
                                     st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFDIR | 0o755,
-                                    st_nlink: 2, st_uid: 0, st_gid: 0, st_size: 0,
-                                    st_blksize: 4096, st_blocks: 0,
+                                    st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                                    st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                                 }
                             } else {
                                 KernelStat {
                                     st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFREG | 0o644,
-                                    st_nlink: 1, st_uid: 0, st_gid: 0, st_size: entries[j].size as u64,
-                                    st_blksize: 4096, st_blocks: ((entries[j].size as u64) + 511) / 512,
+                                    st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: entries[j].size as u64,
+                                    st_blksize: 4096, st_blocks: ((entries[j].size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
                                 }
                             });
                             break;

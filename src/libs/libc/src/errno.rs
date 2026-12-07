@@ -24,6 +24,14 @@ pub const ENOSYS: i32 = 38;
 static ERRNO_VAL: AtomicI32 = AtomicI32::new(0);
 
 
+/// Возвращает указатель на глобальный errno (для макроса `#define errno (*__errno_location())` в C)
+/// Редактировал: CubeDev
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn __errno_location() -> *mut i32 {
+    ERRNO_VAL.as_ptr()
+}
+
+
 /// Возвращает текущее значение errno
 #[inline]
 pub fn get_errno() -> i32 {

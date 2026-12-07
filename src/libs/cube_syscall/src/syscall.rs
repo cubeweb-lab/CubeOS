@@ -122,9 +122,13 @@ pub struct KernelStat {
     pub st_nlink:   u32,
     pub st_uid:     u32,
     pub st_gid:     u32,
+    pub st_rdev:    u64,
     pub st_size:    u64,
     pub st_blksize: u64,
     pub st_blocks:  u64,
+    pub st_atime:   i64,
+    pub st_mtime:   i64,
+    pub st_ctime:   i64,
 }
 
 /// Структура времени для clock_gettime и nanosleep

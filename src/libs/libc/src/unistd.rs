@@ -202,7 +202,7 @@ pub extern "C" fn fork() -> i32 {
 
 /// Заменяет текущий процесс новым исполняемым файлом по пути `path`
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn execv(path: *const u8) -> i32 {
+pub unsafe extern "C" fn execv(path: *const u8, _argv: *const *const u8) -> i32 {
     if path.is_null() {
         set_errno(EFAULT);
         return -1;
@@ -219,4 +219,32 @@ pub unsafe extern "C" fn execv(path: *const u8) -> i32 {
 pub unsafe extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
     let st_opt = if status.is_null() { None } else { Some(&mut *status) };
     check_syscall(cube_syscall::waitpid(pid as isize, st_opt, options as usize)) as i32
+}
+
+
+/// Внутренний мост для getdents из C sysroot
+/// Редактировал: CubeDev
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn __cube_getdents(fd: i32, buf: *mut u8, len: usize) -> isize {
+    if fd < 0 || buf.is_null() {
+        return -1;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, len);
+    check_syscall(cube_syscall::getdents(fd as usize, slice))
+}
+
+
+/// Внутренний мост для mmap из C sysroot
+/// Редактировал: CubeDev
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn __cube_mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32) -> isize {
+    cube_syscall::mmap(addr, len, prot as usize, flags as usize, fd as isize)
+}
+
+
+/// Внутренний мост для munmap из C sysroot
+/// Редактировал: CubeDev
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn __cube_munmap(addr: usize, len: usize) -> i32 {
+    check_syscall(cube_syscall::munmap(addr, len)) as i32
 }
