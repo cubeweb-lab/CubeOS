@@ -207,7 +207,7 @@ pub extern "C" fn _start(api: *const KernelApi) -> ! {
                 let mut arg_buf = [0u8; 64];
                 let copy_len = arg.len().min(63);
                 arg_buf[..copy_len].copy_from_slice(&arg.as_bytes()[..copy_len]);
-                let num = unsafe { libc::stdlib::strtol(arg_buf.as_ptr(), core::ptr::null_mut(), 10) };
+                let num = unsafe { qlibc::stdlib::strtol(arg_buf.as_ptr(), core::ptr::null_mut(), 10) };
                 print_f64(libm::sqrt(num as f64));
                 serial_print("\n");
             }
@@ -220,7 +220,7 @@ pub extern "C" fn _start(api: *const KernelApi) -> ! {
                 serial_print("Goodbye!\n");
                 /*loop { unsafe { asm!("cli; hlt") } }*/
                 // Закомментировал: CubeDev
-                libc::stdlib::exit(0);
+                qlibc::stdlib::exit(0);
             }
             _ if cmd.starts_with("echo ") => {
                 let text = &cmd[5..];

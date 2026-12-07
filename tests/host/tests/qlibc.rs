@@ -1,10 +1,10 @@
-// Хост-тесты для базовой библиотеки libc (errno, ctype, string, stdlib).
+// Хост-тесты для базовой библиотеки qlibc (errno, ctype, string, stdlib).
 // Редактировал: CubeDev
 
-use libc::ctype::{isalnum, isalpha, isdigit, isspace, tolower, toupper};
-use libc::errno::{check_syscall, get_errno, set_errno, EINVAL, ENOENT};
-use libc::stdlib::{abs, atoi, labs, strtol};
-use libc::string::{memcmp, memcpy, memmove, memset, strchr, strcmp, strcpy, strlen, strncmp};
+use qlibc::ctype::{isalnum, isalpha, isdigit, isspace, tolower, toupper};
+use qlibc::errno::{check_syscall, get_errno, set_errno, EINVAL, ENOENT};
+use qlibc::stdlib::{abs, atoi, labs, strtol};
+use qlibc::string::{memcmp, memcpy, memmove, memset, strchr, strcmp, strcpy, strlen, strncmp};
 
 
 #[test]

@@ -1,9 +1,9 @@
 [package]
-name = "libc"
+name = "qlibc"
 version = "0.1.0"
 edition = "2021"
 authors = ["CubeDev"]
-description = "POSIX-oriented C library subset for CubeOS (#![no_std])"
+description = "qvkap POSIX-oriented C library subset (qlibc) for CubeOS (#![no_std])"
 
 [features]
 standalone = []

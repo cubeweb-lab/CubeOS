@@ -7,4 +7,4 @@ edition = "2024"
 # Математическая библиотека libm для хост-тестирования
 # Редактировал: CubeDev
 libm = { path = "../../src/libs/libm" }
-libc = { path = "../../src/libs/libc" }
+qlibc = { path = "../../src/libs/qlibc" }
