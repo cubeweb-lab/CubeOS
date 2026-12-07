@@ -26,16 +26,17 @@ fn console_putc(byte: u8) {
 }
 
 fn console_clear() {
-    unsafe {
-        if !API.is_null() {
-            ((*API).clear)();
-        }
-    }
+    serial_only("\x1B[2J\x1B[H");
 }
 
 fn out_byte(byte: u8) {
-    serial_out(byte);
-    console_putc(byte);
+    /*serial_out(byte);
+    console_putc(byte);*/
+    // Закомментировал: CubeDev
+    // В Ring 3 вывод идёт через системный вызов SYS_WRITE (пишет и в serial, и на экран VESA)
+    // Редактировал: CubeDev
+    let buf = [byte];
+    let _ = cube_syscall::write(cube_syscall::STDOUT, &buf);
 }
 
 /// Печатает целое число i64 в консоль и serial
@@ -217,7 +218,9 @@ pub extern "C" fn _start(api: *const KernelApi) -> ! {
             }
             "exit" => {
                 serial_print("Goodbye!\n");
-                loop { unsafe { asm!("cli; hlt") } }
+                /*loop { unsafe { asm!("cli; hlt") } }*/
+                // Закомментировал: CubeDev
+                libc::stdlib::exit(0);
             }
             _ if cmd.starts_with("echo ") => {
                 let text = &cmd[5..];

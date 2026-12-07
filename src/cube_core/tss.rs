@@ -1,7 +1,11 @@
 // src/cube_core/tss.rs
 use core::arch::asm;
 
-#[repr(C, align(16))]
+/*#[repr(C, align(16))]*/
+// Закомментировал: CubeDev
+// Аппаратный 64-битный TSS требует packed-раскладку, иначе rsp0 смещается на 8 вместо 4
+// Редактировал: CubeDev
+#[repr(C, packed)]
 pub struct TSS {
     pub reserved0: u32,
     pub rsp0: u64,

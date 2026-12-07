@@ -5,6 +5,9 @@ edition = "2021"
 authors = ["CubeDev"]
 description = "POSIX-oriented C library subset for CubeOS (#![no_std])"
 
+[features]
+standalone = []
+
 [dependencies]
 cube_syscall = { path = "../cube_syscall" }
 libm = { path = "../libm" }

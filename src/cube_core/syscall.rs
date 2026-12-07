@@ -230,7 +230,11 @@ pub fn init_syscall(kernel_rsp: u64) {
         let efer = rdmsr(IA32_EFER);
         wrmsr(IA32_EFER, efer | 1);
 
-        wrmsr(IA32_STAR, (0x08u64 << 48) | (0x18u64 << 32));
+        /*wrmsr(IA32_STAR, (0x08u64 << 48) | (0x18u64 << 32));*/
+        // Закомментировал: CubeDev
+        // STAR[47:32] = 0x08 (Kernel CS=0x08, SS=0x10), STAR[63:48] = 0x10
+        // Редактировал: CubeDev
+        wrmsr(IA32_STAR, (0x10u64 << 48) | (0x08u64 << 32));
         wrmsr(IA32_LSTAR, syscall_entry as u64);
         wrmsr(IA32_FMASK, 0x700);
 
@@ -429,7 +433,11 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             if a1 <= 2 && a2 != 0 && a3 > 0 && a3 <= 0x10000 {
                 let ptr = a2 as *const u8;
                 for i in 0..a3 as usize {
-                    unsafe { crate::serial::send_byte(*ptr.add(i)); }
+                    unsafe {
+                        let ch = *ptr.add(i);
+                        crate::serial::send_byte(ch);
+                        crate::vesa_log::console_putc(ch);
+                    }
                 }
                 a3
             } else if (a1 as usize) < MAX_FD && a2 != 0 && a3 > 0 {

@@ -241,6 +241,12 @@ pub extern "C" fn rust_main(magic: u32, info_addr: u32) -> ! {
     serial::log_ok("Scheduler initialized");
     if let Some(ref mut logger) = vesa_log { logger.log("OK", "Scheduler initialized"); }
 
+    // Инициализация TSS и системных вызовов syscall/sysret для Ring 3
+    // Редактировал: CubeDev
+    let syscall_kstack = memory::alloc_page().expect("syscall stack") + 4096;
+    tss::init_tss(syscall_kstack);
+    syscall::init_syscall(syscall_kstack);
+
     // 14. I/O APIC: клавиатура IRQ1 → вектор 0x21
     apic::ioapic_set_irq(1, 0x21, 0);
     serial::log_ok("I/O APIC IRQ1 → 0x21");
@@ -269,6 +275,9 @@ pub extern "C" fn rust_main(magic: u32, info_addr: u32) -> ! {
 
         if fs.mount_fat32(&ata, 1) {
             log_both(&mut vesa_log, "OK", "FAT32 filesystem mounted");
+            // Передаём ссылки на ФС и ATA в обработчик сисколлов
+            // Редактировал: CubeDev
+            syscall::set_fs_refs(&fs as *const _, &ata as *const _);
 
             let mut config_buf = [0u8; 4096];
             if let Some(size) = fs.read_file(&ata, "/SYSTEM/CONFIG/BOOT.CFG", &mut config_buf) {

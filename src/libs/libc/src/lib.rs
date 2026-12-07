@@ -18,3 +18,9 @@ pub mod unistd;
 
 // Реэкспорт математической библиотеки libm как части стандартного окружения C
 pub use libm;
+
+#[cfg(feature = "standalone")]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    cube_syscall::exit(134)
+}
