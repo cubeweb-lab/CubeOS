@@ -472,26 +472,30 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             let fd = a1 as usize;
             if a2 == 0 || a3 == 0 { return u64::MAX; }
 
-            // stdin — клавиатура (без sti/hlt!)
+            // stdin — клавиатура PS/2 и последовательный порт COM1
+            // Редактировал: CubeDev
             if fd == 0 {
                 let buf = a2 as *mut u8;
                 let max = a3 as usize;
                 let mut n = 0usize;
-                // Читаем только то, что уже есть в буфере, не блокируя ядро
                 while n < max {
-                    if let Some(sc) = crate::interrupts::keyboard_pop() {
-                        if let Some(ch) = scancode_to_ascii(sc) {
-                            unsafe { *buf.add(n) = ch; }
-                            n += 1;
-                            unsafe { crate::serial::send_byte(ch); }
-                            if ch == b'\n' { break; }
-                        }
+                    let next_ch = if let Some(sc) = crate::interrupts::keyboard_pop() {
+                        scancode_to_ascii(sc)
+                    } else if let Some(raw) = crate::serial::try_read_byte() {
+                        Some(if raw == b'\r' { b'\n' } else { raw })
                     } else {
-                        /*// Данных нет, выходим. Шелл сам решит, что делать (повторить или отдать квант)
-                        break;*/
-                        // Закомментировал: CubeDev
-                        // Для POSIX read(0) возврат 0 означает EOF; ждём хотя бы 1 символ
-                        // Редактировал: CubeDev
+                        None
+                    };
+
+                    if let Some(ch) = next_ch {
+                        unsafe {
+                            *buf.add(n) = ch;
+                            crate::serial::send_byte(ch);
+                            crate::vesa_log::console_putc(ch);
+                        }
+                        n += 1;
+                        if ch == b'\n' { break; }
+                    } else {
                         if n == 0 {
                             unsafe { asm!("sti; hlt; cli"); }
                             continue;

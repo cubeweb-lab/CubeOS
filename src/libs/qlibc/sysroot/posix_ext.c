@@ -760,7 +760,18 @@ int setrlimit(int res, const struct rlimit *r) { (void)res; (void)r; return 0; }
 int statfs(const char *p, struct statfs *b) {
     (void)p; if (b) { memset(b, 0, sizeof(*b)); b->f_bsize = 4096; } return 0;
 }
-int poll(struct pollfd *fds, nfds_t nfds, int timeout) { (void)fds; (void)nfds; (void)timeout; return 0; }
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    (void)timeout;
+    int ready = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
+        if (fds[i].fd == 0 && (fds[i].events & POLLIN)) {
+            fds[i].revents = POLLIN;
+            ready++;
+        }
+    }
+    return ready;
+}
 int prctl(int opt, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5) {
     (void)opt; (void)a2; (void)a3; (void)a4; (void)a5; return 0;
 }
