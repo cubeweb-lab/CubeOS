@@ -1,5 +1,6 @@
 // src/cube_core/syscall.rs
 use core::arch::asm;
+use crate::fs::{self, DirItem, FSManager, EMPTY_ITEM};
 
 const IA32_EFER:  u32 = 0xC0000080;
 const IA32_STAR:  u32 = 0xC0000081;
@@ -36,9 +37,16 @@ pub const SYS_FORK:        u64 = 57;
 pub const SYS_EXECVE:      u64 = 59;
 pub const SYS_WAIT4:       u64 = 61;
 pub const SYS_KILL:        u64 = 62;
-pub const SYS_DEBUG:       u64 = 78;
-pub const SYS_GETPPID:     u64 = 110;
-pub const SYS_FUTEX:       u64 = 202;
+pub const SYS_DEBUG:         u64 = 78;
+pub const SYS_RENAME:        u64 = 82;
+pub const SYS_EXEC:          u64 = 99;
+pub const SYS_FB_INFO:       u64 = 100;
+pub const SYS_FB_MAP:        u64 = 101;
+pub const SYS_LOAD_DRIVER:   u64 = 102;
+pub const SYS_DRIVER_COUNT:  u64 = 103;
+pub const SYS_DRIVER_INFO:   u64 = 104;
+pub const SYS_GETPPID:       u64 = 110;
+pub const SYS_FUTEX:         u64 = 202;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 
 // Коды ошибок POSIX (возвращаются со знаком минус)
@@ -114,9 +122,11 @@ fn err(code: i64) -> u64 {
 }
 
 // open() flags
-const O_RDONLY:    u64 = 0o0;
 const O_WRONLY:    u64 = 0o1;
 const O_RDWR:      u64 = 0o2;
+const O_CREAT:     u64 = 0o100;
+const O_TRUNC:     u64 = 0o1000;
+const O_APPEND:    u64 = 0o2000;
 const O_DIRECTORY: u64 = 0o200000;
 
 // file types
@@ -143,12 +153,26 @@ pub fn reset_process_memory() {
 
 // Таблица fd
 const MAX_FD: usize = 16;
+const MAX_PATH: usize = 256;
+const MAX_DIR_ITEMS: usize = 64;
+
+// The kernel stack of a user task is a single 4 KiB page, far too small for this array (~18 KiB),
+// so it lives in static memory. Only getdents uses it, and the kernel runs one syscall at a time here.
+static mut DIR_ITEMS: [DirItem; MAX_DIR_ITEMS] = [EMPTY_ITEM; MAX_DIR_ITEMS];
+
+// Files open for writing are edited in memory and written back on close. Each fd owns one buffer.
+const WRITE_LIMIT: usize = 4096;
+static mut WRITE_BUF: [[u8; WRITE_LIMIT]; MAX_FD] = [[0; WRITE_LIMIT]; MAX_FD];
 
 #[derive(Copy, Clone)]
 enum FdKind {
     Free,
-    File { cluster: u32, size: u32, offset: u32 },
-    Dir  { cluster: u32 },
+    // Путь абсолютный, нормализованный через Zig
+    File { path: [u8; MAX_PATH], path_len: usize, size: u32, offset: u32 },
+    // pos — индекс следующей записи, которую вернёт getdents
+    Dir  { path: [u8; MAX_PATH], path_len: usize, pos: usize },
+    // size — длина буфера, pos — текущая позиция записи
+    Write { path: [u8; MAX_PATH], path_len: usize, size: usize, pos: usize },
     PipeRead(usize),
     PipeWrite(usize),
 }
@@ -188,31 +212,19 @@ static mut PIPES: [PipeSlot; MAX_PIPES] = [PipeSlot::empty(); MAX_PIPES];
 #[derive(Copy, Clone)]
 struct Fd { kind: FdKind }
 
+// FIXME: FDS, CWD_*, and WRITE_BUF are global, so user tasks share descriptors
+// and working directories. Move this state into the task/address-space object
+// before supporting concurrent interactive jobs.
 static mut FDS: [Fd; MAX_FD] = [Fd { kind: FdKind::Free }; MAX_FD];
 
-// Текущая директория
+// Текущая директория: кластер (0 = корень) и абсолютный путь
 static mut CWD_CLUSTER: u32 = 0;
-static mut CWD_PATH:    [u8; 256] = [0; 256];
+static mut CWD_PATH:    [u8; MAX_PATH] = {
+    let mut path = [0u8; MAX_PATH];
+    path[0] = b'/';
+    path
+};
 static mut CWD_PATH_LEN: usize = 1;
-
-// Ссылки на FS и ATA
-static mut FS_PTR:  *const crate::fs::FSManager = core::ptr::null();
-static mut ATA_PTR: *const crate::ata::AtaDrive  = core::ptr::null();
-
-unsafe fn fs() -> &'static crate::fs::FSManager { &*FS_PTR }
-unsafe fn ata() -> &'static crate::ata::AtaDrive { &*ATA_PTR }
-
-pub fn set_fs_refs(fs: *const crate::fs::FSManager, ata: *const crate::ata::AtaDrive) {
-    unsafe {
-        FS_PTR = fs;
-        ATA_PTR = ata;
-        if let Some(ref f) = (*fs).fat32 {
-            CWD_CLUSTER = f.bpb.root_cluster;
-        }
-        CWD_PATH[0] = b'/';
-        CWD_PATH_LEN = 1;
-    }
-}
 
 unsafe fn wrmsr(msr: u32, val: u64) {
     let lo = val as u32;
@@ -227,6 +239,11 @@ unsafe fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+/// Stack the syscall entry switches to. The scheduler updates it on every switch to a user task.
+pub fn set_kernel_rsp(kernel_rsp: u64) {
+    unsafe { KERNEL_RSP = kernel_rsp };
+}
+
 pub fn init_syscall(kernel_rsp: u64) {
     unsafe {
         KERNEL_RSP = kernel_rsp;
@@ -234,12 +251,15 @@ pub fn init_syscall(kernel_rsp: u64) {
         let efer = rdmsr(IA32_EFER);
         wrmsr(IA32_EFER, efer | 1);
 
-        /*wrmsr(IA32_STAR, (0x08u64 << 48) | (0x18u64 << 32));*/
-        // Закомментировал: CubeDev
-        // STAR[47:32] = 0x08 (Kernel CS=0x08, SS=0x10), STAR[63:48] = 0x10
-        // Редактировал: CubeDev
+        // syscall loads CS = STAR[47:32] (kernel code 0x08) and SS = that + 8 (kernel data 0x10).
+        // Using the user-code selector 0x18 here made every interrupt taken inside a syscall push CS=0x18,
+        // and the iretq that returned from it raised #GP.
         wrmsr(IA32_STAR, (0x10u64 << 48) | (0x08u64 << 32));
         wrmsr(IA32_LSTAR, syscall_entry as u64);
+        // Mask TF, IF and DF on entry. IF must be clear until the entry stub has
+        // switched to the kernel stack, or an IRQ taken between `syscall` and the
+        // RSP swap pushes its frame onto the user stack (kernel then runs on it).
+        // Blocking stdin reads re-enable interrupts explicitly once safe.
         wrmsr(IA32_FMASK, 0x700);
 
         crate::serial::send_string("[SYSCALL] syscall/sysret configured\n");
@@ -252,11 +272,12 @@ pub fn init_syscall(kernel_rsp: u64) {
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
-        // сохранить user RSP/RIP, переключиться на kernel RSP
-        // Редактировал: CubeDev
+        // сохранить user RSP/RIP и положить user RSP на стек ядра
         "mov [rip + {user_rsp}], rsp",
         "mov [rip + {user_rip}], rcx",
+        "mov r10, rsp",
         "mov rsp, [rip + {kernel_rsp}]",
+        "push r10",
 
         // user RIP/RFLAGS → на стек (для iretq)
         "push rcx",
@@ -295,10 +316,11 @@ unsafe extern "C" fn syscall_entry() {
         "pop rdx", "pop rsi", "pop rdi",
         "pop r11",   // user RFLAGS
         "pop rcx",   // user RIP
+        "pop r10",   // user RSP
 
         // iretq-фрейм: SS, RSP, RFLAGS, CS, RIP
         "push 0x23",
-        "push qword ptr [rip + {user_rsp}]",
+        "push r10",
         "push r11",
         "push 0x1B",
         "push rcx",
@@ -319,12 +341,17 @@ fn is_user_address(ptr: u64) -> bool {
     ptr <= 0x00007FFFFFFFFFFF
 }
 
+// Пользовательский буфер [ptr, ptr+len) целиком лежит в user-пространстве
+fn user_range_ok(ptr: u64, len: usize) -> bool {
+    len > 0 && ptr != 0 && is_user_address(ptr) && is_user_address(ptr + len as u64 - 1)
+}
+
 unsafe fn copy_user_str(ptr: u64, len: u64, out: &mut [u8]) -> Option<usize> {
     if ptr == 0 || len == 0 || len as usize > out.len() {
         return None;
     }
     // Защита от обращения к памяти ядра из Ring 3
-    if !is_user_address(ptr) || !is_user_address(ptr + len - 1) {
+    if !user_range_ok(ptr, len as usize) {
         return None;
     }
     let src = ptr as *const u8;
@@ -332,62 +359,6 @@ unsafe fn copy_user_str(ptr: u64, len: u64, out: &mut [u8]) -> Option<usize> {
         out[i] = *src.add(i);
     }
     Some(len as usize)
-}
-
-fn part_len(p: &[u8; 32]) -> usize {
-    p.iter().position(|&b| b == 0).unwrap_or(32)
-}
-
-unsafe fn resolve_path(path: &[u8]) -> Option<(u32, [u8; 11])> {
-    let fs = fs();
-    let fat = fs.fat32.as_ref()?;
-
-    if path == b"/" {
-        return Some((fat.bpb.root_cluster, *b"           "));
-    }
-
-    let mut dir_cluster = if path.first() == Some(&b'/') {
-        fat.bpb.root_cluster
-    } else {
-        CWD_CLUSTER
-    };
-
-    let mut parts: [[u8; 32]; 16] = [[0; 32]; 16];
-    let mut nparts = 0;
-    let mut cur_len = 0;
-    for &b in path {
-        if b == b'/' {
-            if cur_len > 0 { nparts += 1; cur_len = 0; }
-        } else if cur_len < 32 && nparts < 16 {
-            parts[nparts][cur_len] = b;
-            cur_len += 1;
-        }
-    }
-    if cur_len > 0 { nparts += 1; }
-    if nparts == 0 { return None; }
-
-    for i in 0..nparts.saturating_sub(1) {
-        let l = part_len(&parts[i]);
-        let comp = &parts[i][..l];
-        let name83 = crate::fs::fat32::Fat32::name_to_83(core::str::from_utf8(comp).ok()?)?;
-        let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-        let count = fat.list_dir_entries(ata(), dir_cluster, &mut entries);
-        let mut found = false;
-        for j in 0..count {
-            if entries[j].name == name83 && entries[j].is_directory() {
-                dir_cluster = entries[j].cluster();
-                found = true;
-                break;
-            }
-        }
-        if !found { return None; }
-    }
-
-    let last = nparts - 1;
-    let l = part_len(&parts[last]);
-    let comp = &parts[last][..l];
-    let name83 = crate::fs::fat32::Fat32::name_to_83(core::str::from_utf8(comp).ok()?)?;
-    Some((dir_cluster, name83))
 }
 
 unsafe fn fd_alloc() -> Option<usize> {
@@ -426,6 +397,109 @@ fn scancode_to_ascii(sc: u8) -> Option<u8> {
     } else { None }
 }
 
+// Копия текущего рабочего каталога (кластер и путь) для разрешения относительных путей
+unsafe fn cwd_snapshot() -> (u32, [u8; MAX_PATH], usize) {
+    (CWD_CLUSTER, CWD_PATH, CWD_PATH_LEN)
+}
+
+// Opens a file for writing. O_CREAT creates it when missing; without O_TRUNC the existing contents are kept.
+unsafe fn open_for_write(flags: u64, input: &[u8]) -> u64 {
+    let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+    if fs::resolve(cwd_cluster, &cwd_path[..cwd_len], input).is_none() {
+        if flags & O_CREAT == 0 { return u64::MAX; }
+        if !fs::write_file(cwd_cluster, input, &[]) { return u64::MAX; }
+    }
+    let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], input) {
+        Some(r) => r,
+        None => return u64::MAX,
+    };
+    let abs_len = resolved.path_len as usize;
+    let stat = match fs::stat(0, &resolved.path[..abs_len]) {
+        Some(s) => s,
+        None => return u64::MAX,
+    };
+    if stat.is_dir != 0 || stat.size as usize > WRITE_LIMIT { return u64::MAX; }
+    let fd = match fd_alloc() {
+        Some(fd) => fd,
+        None => return u64::MAX,
+    };
+
+    let mut size = 0usize;
+    if flags & O_TRUNC == 0 && stat.size > 0 {
+        let write_bufs = &mut *core::ptr::addr_of_mut!(WRITE_BUF);
+        let buf = &mut write_bufs[fd][..stat.size as usize];
+        match fs::read(0, &resolved.path[..abs_len], 0, buf) {
+            Some(n) => size = n,
+            None => return u64::MAX,
+        }
+    }
+    let pos = if flags & O_APPEND != 0 { size } else { 0 };
+    FDS[fd].kind = FdKind::Write { path: resolved.path, path_len: abs_len, size, pos };
+    fd as u64
+}
+
+// Copies user bytes into the fd's buffer at its position and advances the position.
+unsafe fn write_file_fd(fd: usize, ptr: u64, len: u64) -> u64 {
+    if fd >= MAX_FD || len == 0 || !user_range_ok(ptr, len as usize) { return u64::MAX; }
+    let (pos, size) = match FDS[fd].kind {
+        FdKind::Write { pos, size, .. } => (pos, size),
+        _ => return u64::MAX,
+    };
+    let n = len as usize;
+    if pos + n > WRITE_LIMIT { return u64::MAX; }
+    let src = core::slice::from_raw_parts(ptr as *const u8, n);
+    let write_bufs = &mut *core::ptr::addr_of_mut!(WRITE_BUF);
+    write_bufs[fd][pos..pos + n].copy_from_slice(src);
+    let new_pos = pos + n;
+    if let FdKind::Write { ref mut pos, ref mut size, .. } = FDS[fd].kind {
+        *pos = new_pos;
+        *size = (*size).max(new_pos);
+    }
+    n as u64
+}
+
+// Writes the buffer of a file opened for writing back to the volume. Other fds have nothing to flush.
+unsafe fn flush_write_fd(fd: usize) -> u64 {
+    let (path, path_len, size) = match FDS[fd].kind {
+        FdKind::Write { path, path_len, size, .. } => (path, path_len, size),
+        _ => return 0,
+    };
+    let write_bufs = &*core::ptr::addr_of!(WRITE_BUF);
+    let data = &write_bufs[fd][..size];
+    if fs::write_file(0, &path[..path_len], data) { 0 } else { u64::MAX }
+}
+
+// Shift state from the make/break codes of the two shift keys.
+static mut SHIFT_DOWN: bool = false;
+
+// Like scancode_to_ascii, but tracks Shift so capital letters and symbols such as '>' come out right.
+fn key_to_ascii(sc: u8) -> Option<u8> {
+    match sc {
+        0x2A | 0x36 => {
+            unsafe { SHIFT_DOWN = true };
+            return None;
+        }
+        0xAA | 0xB6 => {
+            unsafe { SHIFT_DOWN = false };
+            return None;
+        }
+        _ => {}
+    }
+    let c = scancode_to_ascii(sc)?;
+    if unsafe { SHIFT_DOWN } { Some(shifted(c)) } else { Some(c) }
+}
+
+fn shifted(c: u8) -> u8 {
+    match c {
+        b'a'..=b'z' => c - 32,
+        b'1' => b'!', b'2' => b'@', b'3' => b'#', b'4' => b'$', b'5' => b'%',
+        b'6' => b'^', b'7' => b'&', b'8' => b'*', b'9' => b'(', b'0' => b')',
+        b'-' => b'_', b'=' => b'+', b'[' => b'{', b']' => b'}', b'\\' => b'|',
+        b';' => b':', b'\'' => b'"', b'`' => b'~', b',' => b'<', b'.' => b'>', b'/' => b'?',
+        _ => c,
+    }
+}
+
 // === Главный dispatcher ===
 
 #[no_mangle]
@@ -434,14 +508,17 @@ fn scancode_to_ascii(sc: u8) -> Option<u8> {
 extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> u64 {
     match num {
         SYS_WRITE => {
+            if a1 >= 3 {
+                return unsafe { write_file_fd(a1 as usize, a2, a3) };
+            }
             if a1 <= 2 && a2 != 0 && a3 > 0 && a3 <= 0x10000 {
+                // FIXME: validate a2/a3 with user_range_ok first; otherwise a
+                // bad pointer can make the kernel read and echo kernel memory.
                 let ptr = a2 as *const u8;
                 for i in 0..a3 as usize {
-                    unsafe {
-                        let ch = *ptr.add(i);
-                        crate::serial::send_byte(ch);
-                        crate::vesa_log::console_putc(ch);
-                    }
+                    let byte = unsafe { *ptr.add(i) };
+                    crate::serial::send_byte(byte);
+                    crate::vesa_log::console_putc(byte);
                 }
                 a3
             } else if (a1 as usize) < MAX_FD && a2 != 0 && a3 > 0 {
@@ -475,12 +552,14 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             // stdin — клавиатура PS/2 и последовательный порт COM1
             // Редактировал: CubeDev
             if fd == 0 {
+                // FIXME: validate a2/a3 with user_range_ok before writing
+                // keyboard bytes; this path currently trusts the destination.
                 let buf = a2 as *mut u8;
                 let max = a3 as usize;
                 let mut n = 0usize;
                 while n < max {
                     let next_ch = if let Some(sc) = crate::interrupts::keyboard_pop() {
-                        scancode_to_ascii(sc)
+                        key_to_ascii(sc)
                     } else if let Some(raw) = crate::serial::try_read_byte() {
                         Some(if raw == b'\r' { b'\n' } else { raw })
                     } else {
@@ -491,15 +570,13 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                         unsafe {
                             *buf.add(n) = ch;
                             crate::serial::send_byte(ch);
-                            crate::vesa_log::console_putc(ch);
                         }
+                        crate::vesa_log::console_putc(ch);
                         n += 1;
                         if ch == b'\n' { break; }
+                    } else if n == 0 {
+                        unsafe { core::arch::asm!("sti", "hlt", "cli") };
                     } else {
-                        if n == 0 {
-                            unsafe { asm!("sti; hlt; cli"); }
-                            continue;
-                        }
                         break;
                     }
                 }
@@ -508,29 +585,24 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
 
             // Чтение из файлов
             if fd >= MAX_FD { return u64::MAX; }
+            if !user_range_ok(a2, a3 as usize) { return u64::MAX; }
 
             unsafe {
                 match FDS[fd].kind {
-                    FdKind::File { cluster, size, offset } => {
+                    FdKind::File { path, path_len, size, offset } => {
                         let remaining = size.saturating_sub(offset) as usize;
                         let to_read = (a3 as usize).min(remaining);
                         if to_read == 0 { return 0; }
-                        let fat = match fs().fat32.as_ref() {
-                            Some(f) => f,
-                            None => return u64::MAX,
-                        };
-                        let mut tmp = [0u8; 65536];
-                        if fat.read_file(ata(), cluster, &mut tmp, size).is_none() {
-                            return u64::MAX;
+                        let out = core::slice::from_raw_parts_mut(a2 as *mut u8, to_read);
+                        match fs::read(0, &path[..path_len], offset, out) {
+                            Some(n) => {
+                                if let FdKind::File { ref mut offset, .. } = FDS[fd].kind {
+                                    *offset += n as u32;
+                                }
+                                n as u64
+                            }
+                            None => u64::MAX,
                         }
-                        let dst = a2 as *mut u8;
-                        for i in 0..to_read {
-                            *dst.add(i) = tmp[offset as usize + i];
-                        }
-                        if let FdKind::File { ref mut offset, .. } = FDS[fd].kind {
-                            *offset += to_read as u32;
-                        }
-                        to_read as u64
                     }
                     FdKind::Dir { .. } => 0,
                     // Чтение из открытого пайпа
@@ -550,6 +622,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                         to_read as u64
                     }
                     FdKind::PipeWrite(_) => err(EBADF),
+                    FdKind::Write { .. } => u64::MAX,
                     FdKind::Free => err(EBADF),
                 }
             }
@@ -557,55 +630,43 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
         SYS_OPEN => {
             // a1 = flags, a2 = path_ptr, a3 = path_len
             if a2 == 0 || a3 == 0 { return u64::MAX; }
-            let mut pathbuf = [0u8; 256];
+            let mut pathbuf = [0u8; MAX_PATH];
             let pathlen = match unsafe { copy_user_str(a2, a3, &mut pathbuf) } {
                 Some(n) => n, None => return u64::MAX,
             };
-            let path = &pathbuf[..pathlen];
+            if a1 & (O_WRONLY | O_RDWR) != 0 {
+                return unsafe { open_for_write(a1, &pathbuf[..pathlen]) };
+            }
             unsafe {
-                let resolved = match resolve_path(path) { Some(r) => r, None => return u64::MAX };
-                let (dir_cluster, name83) = resolved;
-                let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
+                let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+                let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
+                    Some(r) => r,
+                    None => return u64::MAX,
+                };
+                let abs_len = resolved.path_len as usize;
+                let stat = match fs::stat(0, &resolved.path[..abs_len]) {
+                    Some(s) => s,
+                    None => return u64::MAX,
+                };
+                let fd = match fd_alloc() {
+                    Some(fd) => fd,
+                    None => return u64::MAX,
+                };
 
-                if dir_cluster == fat.bpb.root_cluster && name83 == *b"           " {
-                    if let Some(fd) = fd_alloc() {
-                        FDS[fd].kind = FdKind::Dir { cluster: fat.bpb.root_cluster };
-                        return fd as u64;
-                    }
-                    return u64::MAX;
+                if stat.is_dir != 0 {
+                    FDS[fd].kind = FdKind::Dir { path: resolved.path, path_len: abs_len, pos: 0 };
+                } else {
+                    if a1 & O_DIRECTORY != 0 { return u64::MAX; }
+                    FDS[fd].kind = FdKind::File { path: resolved.path, path_len: abs_len, size: stat.size, offset: 0 };
                 }
-
-                let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-                let count = fat.list_dir_entries(ata(), dir_cluster, &mut entries);
-                for j in 0..count {
-                    if entries[j].name == name83 {
-                        if entries[j].is_directory() {
-                            if a1 & O_DIRECTORY != 0 || a1 & O_RDONLY != 0 {
-                                if let Some(fd) = fd_alloc() {
-                                    FDS[fd].kind = FdKind::Dir { cluster: entries[j].cluster() };
-                                    return fd as u64;
-                                }
-                            }
-                        } else {
-                            if let Some(fd) = fd_alloc() {
-                                FDS[fd].kind = FdKind::File {
-                                    cluster: entries[j].cluster(),
-                                    size: entries[j].size,
-                                    offset: 0,
-                                };
-                                return fd as u64;
-                            }
-                        }
-                        return u64::MAX;
-                    }
-                }
-                u64::MAX
+                fd as u64
             }
         }
         SYS_CLOSE => {
             if a1 < MAX_FD as u64 {
+                let fd = a1 as usize;
+                let result = unsafe { flush_write_fd(fd) };
                 unsafe {
-                    let fd = a1 as usize;
                     match FDS[fd].kind {
                         FdKind::PipeRead(pid) => {
                             PIPES[pid].readers = PIPES[pid].readers.saturating_sub(1);
@@ -622,129 +683,126 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                         _ => {}
                     }
                     FDS[fd].kind = FdKind::Free;
-                    return 0;
                 }
+                return result;
             }
             err(EBADF)
         }
+        SYS_RENAME => {
+            // a1 = ptr to "old\0new", a2 = total length (matches cube_syscall::rename)
+            if a1 == 0 || a2 == 0 { return u64::MAX; }
+            let mut buf = [0u8; 512];
+            let len = match unsafe { copy_user_str(a1, a2, &mut buf) } {
+                Some(n) => n, None => return u64::MAX,
+            };
+            let sep = match buf[..len].iter().position(|&b| b == 0) {
+                Some(i) => i, None => return u64::MAX,
+            };
+            let old = &buf[..sep];
+            let new = &buf[sep + 1..len];
+            unsafe {
+                if fs::rename(CWD_CLUSTER, old, new) { 0 } else { u64::MAX }
+            }
+        }
         SYS_GETDENTS => {
             let fd = a1 as usize;
-            if fd >= MAX_FD || a2 == 0 || a3 == 0 { return u64::MAX; }
+            if fd >= MAX_FD || !user_range_ok(a2, a3 as usize) { return u64::MAX; }
             unsafe {
-                let cluster = match FDS[fd].kind {
-                    FdKind::Dir { cluster } => cluster,
+                let (path, path_len, pos) = match FDS[fd].kind {
+                    FdKind::Dir { path, path_len, pos } => (path, path_len, pos),
                     _ => return u64::MAX,
                 };
-                let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
-                let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-                let count = fat.list_dir_entries(ata(), cluster, &mut entries);
+                let items = &mut *core::ptr::addr_of_mut!(DIR_ITEMS);
+                let count = match fs::list(0, &path[..path_len], items) {
+                    Some(n) => n,
+                    None => return u64::MAX,
+                };
                 let dst = a2 as *mut u8;
                 let max = a3 as usize;
                 let mut written = 0usize;
-                for j in 0..count {
-                    let e = &entries[j];
-                    let mut name = [0u8; 13];
-                    let nlen = e.name_to_buf(&mut name);
+                let mut next = pos;
+                for j in pos..count {
+                    let e: &DirItem = &items[j];
+                    let nlen = e.name_len as usize;
                     let reclen = (19 + nlen + 1 + 7) & !7;
                     if written + reclen > max { break; }
 
                     let ent = dst.add(written);
-                    *(ent as *mut u64) = e.cluster() as u64;
+                    *(ent as *mut u64) = e.cluster as u64;
                     *((ent.add(8)) as *mut u64) = j as u64;
                     *((ent.add(16)) as *mut u16) = reclen as u16;
-                    *(ent.add(18)) = if e.is_directory() { DT_DIR } else { DT_REG };
-                    for i in 0..nlen { *(ent.add(19 + i)) = name[i]; }
+                    *(ent.add(18)) = if e.attr & 0x10 != 0 { DT_DIR } else { DT_REG };
+                    for i in 0..nlen { *(ent.add(19 + i)) = e.name[i]; }
                     *(ent.add(19 + nlen)) = 0;
                     written += reclen;
+                    next = j + 1;
+                }
+                if let FdKind::Dir { ref mut pos, .. } = FDS[fd].kind {
+                    *pos = next;
                 }
                 written as u64
             }
         }
         SYS_GETCWD => {
-            if a2 == 0 || a3 == 0 { return u64::MAX; }
+            // a1 = buf_ptr, a2 = len (matches cube_syscall::getcwd)
+            if !user_range_ok(a1, a2 as usize) { return u64::MAX; }
             unsafe {
-                let dst = a2 as *mut u8;
-                let len = a3 as usize;
+                let dst = a1 as *mut u8;
+                let len = a2 as usize;
                 let to_copy = CWD_PATH_LEN.min(len);
                 for i in 0..to_copy { *dst.add(i) = CWD_PATH[i]; }
                 to_copy as u64
             }
         }
         SYS_CHDIR => {
-            if a2 == 0 || a3 == 0 { return u64::MAX; }
-            let mut pathbuf = [0u8; 256];
-            let pathlen = match unsafe { copy_user_str(a2, a3, &mut pathbuf) } {
+            // a1 = path_ptr, a2 = len (matches cube_syscall::chdir)
+            if a1 == 0 || a2 == 0 { return u64::MAX; }
+            let mut pathbuf = [0u8; MAX_PATH];
+            let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
                 Some(n) => n, None => return u64::MAX,
             };
-            let path = &pathbuf[..pathlen];
             unsafe {
-                if path == b".." {
-                    let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
-                    let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-                    let count = fat.list_dir_entries(ata(), CWD_CLUSTER, &mut entries);
-                    for j in 0..count {
-                        if entries[j].name == *b"..         " {
-                            CWD_CLUSTER = if entries[j].cluster() == 0 {
-                                fat.bpb.root_cluster
-                            } else { entries[j].cluster() };
-                            let mut i = CWD_PATH_LEN;
-                            while i > 1 && CWD_PATH[i - 1] != b'/' { i -= 1; }
-                            CWD_PATH_LEN = i;
-                            return 0;
-                        }
-                    }
-                    return u64::MAX;
-                }
-                let resolved = match resolve_path(path) { Some(r) => r, None => return u64::MAX };
-                let (dir_cluster, name83) = resolved;
-                let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
-                let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-                let count = fat.list_dir_entries(ata(), dir_cluster, &mut entries);
-                for j in 0..count {
-                    if entries[j].name == name83 && entries[j].is_directory() {
-                        CWD_CLUSTER = entries[j].cluster();
-                        if CWD_PATH_LEN + 1 + pathlen <= CWD_PATH.len() {
-                            CWD_PATH[CWD_PATH_LEN] = b'/';
-                            for i in 0..pathlen { CWD_PATH[CWD_PATH_LEN + 1 + i] = path[i]; }
-                            CWD_PATH_LEN += 1 + pathlen;
-                        }
-                        return 0;
-                    }
-                }
-                u64::MAX
+                let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+                let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
+                    Some(r) => r,
+                    None => return u64::MAX,
+                };
+                if resolved.is_dir == 0 { return u64::MAX; }
+                CWD_CLUSTER = resolved.cluster;
+                CWD_PATH = resolved.path;
+                CWD_PATH_LEN = resolved.path_len as usize;
+                0
             }
         }
         SYS_MKDIR => {
             // a1 = path_ptr, a2 = len, a3 = mode
             if a1 == 0 || a2 == 0 { return u64::MAX; }
-            let mut pathbuf = [0u8; 256];
+            let mut pathbuf = [0u8; MAX_PATH];
             let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
                 Some(n) => n, None => return u64::MAX,
             };
-            let path = &pathbuf[..pathlen];
             unsafe {
-                let resolved = match resolve_path(path) { Some(r) => r, None => return u64::MAX };
-                let (dir_cluster, name83) = resolved;
-                let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
-                if fat.create_dir(ata(), dir_cluster, &name83).is_some() { 0 } else { u64::MAX }
+                if fs::mkdir(CWD_CLUSTER, &pathbuf[..pathlen]) { 0 } else { u64::MAX }
             }
         }
         SYS_UNLINK => {
             if a1 == 0 || a2 == 0 { return u64::MAX; }
-            let mut pathbuf = [0u8; 256];
+            let mut pathbuf = [0u8; MAX_PATH];
             let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
                 Some(n) => n, None => return u64::MAX,
             };
-            let path = &pathbuf[..pathlen];
             unsafe {
-                let resolved = match resolve_path(path) { Some(r) => r, None => return u64::MAX };
-                let (dir_cluster, name83) = resolved;
-                let fat = match fs().fat32.as_ref() { Some(f) => f, None => return u64::MAX };
-                if fat.delete_file(ata(), dir_cluster, &name83) { 0 } else { u64::MAX }
+                // unlink removes only files; directories go through rmdir semantics
+                if let Some(st) = fs::stat(CWD_CLUSTER, &pathbuf[..pathlen]) {
+                    if st.is_dir != 0 { return u64::MAX; }
+                }
+                if fs::unlink(CWD_CLUSTER, &pathbuf[..pathlen]) { 0 } else { u64::MAX }
             }
         }
         SYS_DEBUG => {
             if a2 != 0 && a3 > 0 && a3 <= 0x10000 {
+                // FIXME: validate the message range with user_range_ok to stop
+                // kernel pointers from being printed to the serial console.
                 let ptr = a2 as *const u8;
                 crate::serial::send_string("[USER] ");
                 for i in 0..a3 as usize {
@@ -785,7 +843,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             }
             unsafe {
                 match FDS[fd].kind {
-                    FdKind::File { cluster, size, offset: cur_off } => {
+                    FdKind::File { path, path_len, size, offset: cur_off } => {
                         let base: i64 = match whence {
                             SEEK_SET => 0,
                             SEEK_CUR => cur_off as i64,
@@ -796,10 +854,10 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                             Some(v) if v >= 0 => v as u32,
                             _ => return err(EINVAL),
                         };
-                        FDS[fd].kind = FdKind::File { cluster, size, offset: next };
+                        FDS[fd].kind = FdKind::File { path, path_len, size, offset: next };
                         next as u64
                     }
-                    FdKind::Dir { .. } => err(EINVAL),
+                    FdKind::Dir { .. } | FdKind::Write { .. } => err(EINVAL),
                     FdKind::PipeRead(_) | FdKind::PipeWrite(_) => err(ESPIPE),
                     FdKind::Free => err(EBADF),
                 }
@@ -816,7 +874,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 if new_brk < crate::vmm::USER_HEAP_START || new_brk >= crate::vmm::USER_HEAP_LIMIT {
                     return BRK_CUR;
                 }
-                let page_sz = crate::checks::PAGE_SIZE;
+                let page_sz = crate::memory::PAGE_SIZE as u64;
                 let old_end = (BRK_CUR + page_sz - 1) & !(page_sz - 1);
                 let new_end = (new_brk + page_sz - 1) & !(page_sz - 1);
                 if new_end > old_end {
@@ -851,7 +909,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             if (flags & MAP_ANON) == 0 && addr == 0 {
                 // Разрешаем анонимный mmap по умолчанию для простого выделения памяти
             }
-            let page_sz = crate::checks::PAGE_SIZE;
+            let page_sz = crate::memory::PAGE_SIZE as u64;
             let pages = (len + page_sz - 1) / page_sz;
             let writable = (prot & PROT_WRITE) != 0;
             unsafe {
@@ -884,7 +942,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
         SYS_MUNMAP => {
             let addr = a1;
             let len = a2;
-            let page_sz = crate::checks::PAGE_SIZE;
+            let page_sz = crate::memory::PAGE_SIZE as u64;
             if len == 0 || addr % page_sz != 0 {
                 return err(EINVAL);
             }
@@ -914,15 +972,20 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             } else {
                 unsafe {
                     match FDS[fd].kind {
-                        FdKind::File { cluster, size, .. } => KernelStat {
-                            st_dev: 1, st_ino: cluster as u64, st_mode: S_IFREG | 0o644,
+                        FdKind::File { size, .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
                             st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
                             st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
                         },
-                        FdKind::Dir { cluster } => KernelStat {
-                            st_dev: 1, st_ino: cluster as u64, st_mode: S_IFDIR | 0o755,
+                        FdKind::Dir { .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFDIR | 0o755,
                             st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
                             st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        },
+                        FdKind::Write { size, .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
+                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
                         },
                         FdKind::PipeRead(pid) | FdKind::PipeWrite(pid) => KernelStat {
                             st_dev: 0, st_ino: pid as u64, st_mode: 0o010600,
@@ -942,53 +1005,33 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             if a1 == 0 || a2 == 0 || a3 == 0 || !is_user_address(a3) {
                 return err(EFAULT);
             }
-            let mut pathbuf = [0u8; 256];
+            let mut pathbuf = [0u8; MAX_PATH];
             let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
                 Some(n) => n,
                 None => return err(EFAULT),
             };
-            let path = &pathbuf[..pathlen];
             unsafe {
-                let resolved = match resolve_path(path) {
+                let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+                let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
                     Some(r) => r,
-                    None => return err(2), // ENOENT
+                    None => return err(ENOENT),
                 };
-                let (dir_cluster, name83) = resolved;
-                let fat = match fs().fat32.as_ref() {
-                    Some(f) => f,
-                    None => return err(5), // EIO
+                let abs_len = resolved.path_len as usize;
+                let info = match fs::stat(0, &resolved.path[..abs_len]) {
+                    Some(s) => s,
+                    None => return err(ENOENT),
                 };
-                let st = if name83 == *b"           " {
+                let st = if info.is_dir != 0 {
                     KernelStat {
-                        st_dev: 1, st_ino: dir_cluster as u64, st_mode: S_IFDIR | 0o755,
+                        st_dev: 1, st_ino: 1, st_mode: S_IFDIR | 0o755,
                         st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
                         st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                     }
                 } else {
-                    let mut entries = [crate::fs::fat32::FatDirEntry::new(); 64];
-                    let count = fat.list_dir_entries(ata(), dir_cluster, &mut entries);
-                    let mut found: Option<KernelStat> = None;
-                    for j in 0..count {
-                        if entries[j].name == name83 {
-                            found = Some(if entries[j].is_directory() {
-                                KernelStat {
-                                    st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFDIR | 0o755,
-                                    st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
-                                    st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
-                                }
-                            } else {
-                                KernelStat {
-                                    st_dev: 1, st_ino: entries[j].cluster() as u64, st_mode: S_IFREG | 0o644,
-                                    st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: entries[j].size as u64,
-                                    st_blksize: 4096, st_blocks: ((entries[j].size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
-                                }
-                            });
-                            break;
-                        }
-                    }
-                    match found {
-                        Some(st_val) => st_val,
-                        None => return err(2), // ENOENT
+                    KernelStat {
+                        st_dev: 1, st_ino: 1, st_mode: S_IFREG | 0o644,
+                        st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: info.size as u64,
+                        st_blksize: 4096, st_blocks: ((info.size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
                     }
                 };
                 core::ptr::write(a3 as *mut KernelStat, st);
@@ -1180,22 +1223,24 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 Some(p) => p,
                 None => return err(ENOMEM),
             };
-            let kstack = match crate::memory::alloc_page() {
-                Some(p) => p,
+            let kframe = match crate::memory::allocate_frame() {
+                Some(f) => f,
                 None => return err(ENOMEM),
             };
+            let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
             unsafe {
                 match crate::sched::spawn_user(
                     child_pml4,
                     USER_RIP,
                     USER_RSP,
                     kstack,
+                    1,
                     crate::sched::Qos::Interactive,
                     b"fork_child",
                 ) {
                     Some(pid) => pid,
                     None => {
-                        crate::memory::free_page(kstack);
+                        crate::memory::deallocate_frame(kframe);
                         err(EAGAIN)
                     }
                 }
@@ -1209,22 +1254,24 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             if child_rip == 0 || child_rsp == 0 || !is_user_address(child_rip) || !is_user_address(child_rsp) {
                 return err(EINVAL);
             }
-            let kstack = match crate::memory::alloc_page() {
-                Some(p) => p,
+            let kframe = match crate::memory::allocate_frame() {
+                Some(f) => f,
                 None => return err(ENOMEM),
             };
+            let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
             let cr3 = crate::sched::current_cr3();
             match crate::sched::spawn_user(
                 cr3,
                 child_rip,
                 child_rsp,
                 kstack,
+                1,
                 crate::sched::Qos::Interactive,
                 b"thread",
             ) {
                 Some(pid) => pid,
                 None => {
-                    crate::memory::free_page(kstack);
+                    crate::memory::deallocate_frame(kframe);
                     err(EAGAIN)
                 }
             }
@@ -1244,12 +1291,22 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 Ok(s) => s,
                 Err(_) => return err(EINVAL),
             };
-            unsafe {
-                if !crate::loader::exec(ata(), fs(), path_str) {
-                    return err(ENOENT);
+            let program_buf = unsafe { &mut crate::loader::PROGRAM_BUF.0 };
+            let size = match crate::fs::read(0, &pathbuf[..pathlen], 0, program_buf) {
+                Some(n) => n,
+                None => return err(ENOENT),
+            };
+            let mut aspace = match crate::vmm::AddressSpace::new() {
+                Some(a) => a,
+                None => return err(ENOMEM),
+            };
+            match crate::loader::spawn_program(&mut aspace, &program_buf[..size], path_str, crate::sched::Qos::Interactive) {
+                Some(pid) => pid,
+                None => {
+                    crate::vmm::destroy_pml4(aspace.pml4_phys());
+                    err(ENOENT)
                 }
             }
-            0
         }
         // Ожидание завершения дочернего процесса (waitpid / wait4)
         // Редактировал: CubeDev
@@ -1324,6 +1381,136 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             };
             let ret = crate::sched::update_sigprocmask(how, new_set, old_ptr);
             if ret < 0 { err(-ret) } else { 0 }
+        }
+        SYS_FB_INFO => {
+            let size = core::mem::size_of::<crate::fb::FbInfo>();
+            if a1 == 0 || a2 < size as u64 || !user_range_ok(a1, size) {
+                return u64::MAX;
+            }
+            match crate::fb::info() {
+                Some(info) => {
+                    unsafe {
+                        core::ptr::write_unaligned(a1 as *mut crate::fb::FbInfo, info);
+                    }
+                    0
+                }
+                None => u64::MAX,
+            }
+        }
+        SYS_FB_MAP => match crate::fb::map_current() {
+            Some(addr) => addr,
+            None => u64::MAX,
+        },
+        SYS_EXEC => {
+            // a1 = ptr to "path\\0", a2 = total length (включая \\0)
+            if a1 == 0 || a2 == 0 || a2 > 512 {
+                return u64::MAX;
+            }
+
+            // Копируем путь из user space
+            let mut path_buf = [0u8; 512];
+            let len = match unsafe { copy_user_str(a1, a2, &mut path_buf) } {
+                Some(n) => n,
+                None => return u64::MAX,
+            };
+
+            // Проверка: строка должна содержать нулевой терминатор
+            if path_buf[..len].iter().all(|&b| b != 0) {
+                return u64::MAX;
+            }
+
+            let path = match core::str::from_utf8(&path_buf[..len]) {
+                Ok(s) => s.trim_end_matches('\0'),
+                Err(_) => return u64::MAX,
+            };
+
+            let program_buf = unsafe { &mut crate::loader::PROGRAM_BUF.0 };
+            const START_DIR: u32 = 0;
+            let size = match crate::fs::read(START_DIR, path.as_bytes(), 0, program_buf) {
+                Some(n) => n,
+                None => return u64::MAX,
+            };
+            if size < 4 || program_buf[0..4] != [0x7F, b'E', b'L', b'F'] {
+                return u64::MAX;
+            }
+
+
+            // Создаём новое адресное пространство
+            let mut aspace = match crate::vmm::AddressSpace::new() {
+                Some(a) => a,
+                None => {
+                    crate::serial::send_string("[SYSCALL] EXEC: failed to create AddressSpace\n");
+                    return u64::MAX;
+                }
+            };
+
+            // Загружаем и запускаем программу
+            match crate::loader::spawn_program(&mut aspace, &program_buf[..size], path, crate::sched::Qos::Interactive) {
+                Some(pid) => {
+                    crate::serial::send_string("[SYSCALL] EXEC: launched ");
+                    crate::serial::send_string(path);
+                    crate::serial::send_string(" as pid=");
+
+                    // Вывод PID (без внешних утилит)
+                    let mut temp = [0u8; 20];
+                    let mut i = 19;
+                    let mut n = pid as usize;
+                    if n == 0 {
+                        temp[i] = b'0';
+                        i -= 1;
+                    } else {
+                        while n > 0 && i > 0 {
+                            temp[i] = b'0' + (n % 10) as u8;
+                            n /= 10;
+                            i -= 1;
+                        }
+                    }
+                    crate::serial::send_string(core::str::from_utf8(&temp[i+1..]).unwrap_or("?"));
+                    crate::serial::send_string("\n");
+
+                    pid as u64
+                }
+                None => {
+                    // Ошибка загрузки — освобождаем ресурсы
+                    crate::vmm::destroy_pml4(aspace.pml4_phys());
+                    u64::MAX
+                }
+            }
+        }
+        SYS_LOAD_DRIVER => {
+            if a1 == 0 || a2 == 0 || a2 > 512 {
+                return u64::MAX;
+            }
+            let mut path_buf = [0u8; 512];
+            let len = match unsafe { copy_user_str(a1, a2, &mut path_buf) } {
+                Some(len) => len,
+                None => return u64::MAX,
+            };
+            if path_buf[..len].iter().all(|&b| b != 0) {
+                return u64::MAX;
+            }
+            let path = match core::str::from_utf8(&path_buf[..len]) {
+                Ok(s) => s.trim_end_matches('\0'),
+                Err(_) => return u64::MAX,
+            };
+            match crate::driver::load(&FSManager::new(), path) {
+                Some(pid) => pid,
+                None => u64::MAX,
+            }
+        }
+        SYS_DRIVER_COUNT => crate::driver::count() as u64,
+        SYS_DRIVER_INFO => {
+            if !user_range_ok(a2, crate::driver::DRIVER_INFO_SIZE) {
+                return u64::MAX;
+            }
+            let mut info = [0u8; crate::driver::DRIVER_INFO_SIZE];
+            if !crate::driver::info(a1 as usize, &mut info) {
+                return u64::MAX;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(info.as_ptr(), a2 as *mut u8, info.len());
+            }
+            0
         }
         _ => {
             crate::serial::send_string("[SYSCALL] unknown num=");

@@ -3,12 +3,17 @@ name = "cube_core"
 version = "1.0.0"
 edition = "2021"
 
+[features]
+kernel-debug = []
+
 [lib]
 name = "cube_core"
 crate-type = ["staticlib"]
 path = "lib.rs"
 
 [dependencies]
+x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
+ext4_rs = { path = "../../vendor/ext4_rs" }
 # Математическая библиотека libm (no_std)
 # Редактировал: CubeDev
 libm = { path = "../libs/libm" }
