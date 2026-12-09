@@ -59,6 +59,55 @@ fn read_line(buf: &mut [u8; MAX_LINE]) -> usize {
     }
 }
 
+/// Печатает целое число i64 в stdout
+/// Редактировал: CubeDev
+fn print_i64(mut val: i64) {
+    if val < 0 {
+        emit(b"-");
+        val = val.wrapping_neg();
+    }
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    if val == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while val > 0 && idx > 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+    }
+    emit(&buf[idx..]);
+}
+
+/// Печатает число с плавающей точкой с точностью до 4 знаков после запятой
+/// Редактировал: CubeDev
+fn print_f64(val: f64) {
+    if val.is_nan() {
+        out("NaN");
+        return;
+    }
+    let scaled = libm::round(val * 10000.0) as i64;
+    let abs_scaled = if scaled < 0 {
+        emit(b"-");
+        scaled.wrapping_neg()
+    } else {
+        scaled
+    };
+    let int_part = abs_scaled / 10000;
+    let frac_part = abs_scaled % 10000;
+    print_i64(int_part);
+    emit(b".");
+    let frac_digits = [
+        b'0' + ((frac_part / 1000) % 10) as u8,
+        b'0' + ((frac_part / 100) % 10) as u8,
+        b'0' + ((frac_part / 10) % 10) as u8,
+        b'0' + (frac_part % 10) as u8,
+    ];
+    emit(&frac_digits);
+}
+
 fn prompt() {
     let mut cwd = [0u8; MAX_PATH];
     let n = sys::getcwd(&mut cwd);
@@ -319,6 +368,17 @@ fn run(args: &[&str]) -> bool {
         "help" => cmd_help(),
         "version" => cmd_version(),
         "echo" => cmd_echo(&args[1..]),
+        "sqrt" => match args.get(1) {
+            Some(arg) => {
+                let mut arg_buf = [0u8; 64];
+                let copy_len = arg.len().min(63);
+                arg_buf[..copy_len].copy_from_slice(&arg.as_bytes()[..copy_len]);
+                let num = unsafe { qlibc::stdlib::strtol(arg_buf.as_ptr(), core::ptr::null_mut(), 10) };
+                print_f64(libm::sqrt(num as f64));
+                out("\n");
+            }
+            None => err("usage: sqrt <n>\n"),
+        },
         "pwd" => cmd_pwd(),
         "v" => cmd_v(),
         "cd" => {

@@ -2,6 +2,13 @@
 use core::arch::asm;
 
 pub unsafe fn enter_ring3(entry_point: u64, user_stack: u64) -> ! {
+    enter_ring3_with_arg(entry_point, user_stack, 0)
+}
+
+
+/// Переход в Ring 3 с передачей аргумента в регистр rdi
+/// Редактировал: CubeDev
+pub unsafe fn enter_ring3_with_arg(entry_point: u64, user_stack: u64, arg_rdi: u64) -> ! {
     crate::serial::send_string("[RING3] entry=0x");
     let mut hex = [0u8; 16];
     for i in 0..16 {
@@ -37,6 +44,7 @@ pub unsafe fn enter_ring3(entry_point: u64, user_stack: u64) -> ! {
          flags = in(reg) rflags,
          cs    = in(reg) user_cs,
          rip   = in(reg) entry_point,
+         in("rdi") arg_rdi,
          options(noreturn)
     );
 }

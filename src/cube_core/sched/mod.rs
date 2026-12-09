@@ -32,6 +32,8 @@ pub fn init() {
             base_priority: 0, priority: 0, quantum: 1,
             ticks_waited: 0, stack_base: 0, stack_pages: 0,
             cr3: KERNEL_CR3, user_rsp: 0, user_rip: 0,
+            ppid: 0, exit_code: 0,
+            sig_pending: 0, sig_mask: 0, sig_handlers: [0; 32],
             name: *b"idle\0\0\0\0\0\0\0\0\0\0\0\0",
         };
         RQ.tasks[0] = idle;
@@ -110,6 +112,7 @@ pub fn spawn_user(
         t.cr3 = cr3;
         t.user_rsp = user_rsp;
         t.user_rip = user_rip;
+        t.ppid = RQ.tasks[CURRENT.load(Ordering::Relaxed)].pid;
         let n = name.len().min(15);
         t.name[..n].copy_from_slice(&name[..n]);
         t.name[n] = 0;
@@ -199,8 +202,16 @@ pub fn tick() {
 }
 
 pub fn exit_current() -> ! {
+    exit_current_with_code(0)
+}
+
+
+/// Завершает текущую задачу с сохранением кода возврата для waitpid
+/// Редактировал: CubeDev
+pub fn exit_current_with_code(code: i32) -> ! {
     unsafe {
         let cur = CURRENT.load(Ordering::Relaxed);
+        RQ.tasks[cur].exit_code = code;
         RQ.tasks[cur].state = State::Zombie;
         RQ.tasks[cur].quantum = 0;
     }
@@ -222,4 +233,141 @@ pub fn current_pid() -> u64 {
 
 pub fn current_cr3() -> u64 {
     unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].cr3 }
+}
+
+
+/// Возвращает PPID текущего процесса
+/// Редактировал: CubeDev
+pub fn current_ppid() -> u64 {
+    unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].ppid }
+}
+
+
+/// Ожидает завершения дочернего процесса (waitpid); возвращает PID или отрицательный код (-ECHILD = -10)
+/// Редактировал: CubeDev
+pub fn wait_pid(target_pid: i64, status_ptr: *mut i32, options: u64) -> i64 {
+    let cur_pid = current_pid();
+    let wnohang = (options & 1) != 0;
+
+    loop {
+        let mut has_child = false;
+        unsafe {
+            for i in 0..MAX_TASKS {
+                let t = &mut RQ.tasks[i];
+                if t.state == State::Free || t.ppid != cur_pid {
+                    continue;
+                }
+                if target_pid > 0 && t.pid != target_pid as u64 {
+                    continue;
+                }
+                has_child = true;
+                if t.state == State::Zombie {
+                    let child_pid = t.pid as i64;
+                    if !status_ptr.is_null() {
+                        *status_ptr = (t.exit_code & 0xFF) << 8;
+                    }
+                    *t = Task::free();
+                    return child_pid;
+                }
+            }
+        }
+
+        if !has_child {
+            return -10; // ECHILD
+        }
+
+        if wnohang {
+            return 0;
+        }
+
+        tick();
+        unsafe { asm!("sti; hlt; cli"); }
+    }
+}
+
+
+/// Отправляет сигнал процессу `target_pid` (kill)
+/// Редактировал: CubeDev
+pub fn send_signal(target_pid: u64, sig: u32) -> i64 {
+    if sig >= 32 {
+        return -22; // EINVAL
+    }
+
+    unsafe {
+        for i in 0..MAX_TASKS {
+            let t = &mut RQ.tasks[i];
+            if t.state != State::Free && t.pid == target_pid {
+                if sig == 0 {
+                    return 0;
+                }
+                t.sig_pending |= 1u64 << sig;
+                // SIGKILL (9) или SIGTERM (15) без пользовательского обработчика завершают задачу
+                if sig == 9 || (sig == 15 && t.sig_handlers[sig as usize] == 0) {
+                    t.exit_code = 128 + sig as i32;
+                    t.state = State::Zombie;
+                    t.quantum = 0;
+                }
+                return 0;
+            }
+        }
+    }
+    -3 // ESRCH
+}
+
+
+/// Устанавливает обработчик сигнала для текущего процесса (sigaction)
+/// Редактировал: CubeDev
+pub fn set_sigaction(sig: u32, handler: u64) -> i64 {
+    if sig == 0 || sig >= 32 || sig == 9 || sig == 19 {
+        return -22; // EINVAL
+    }
+
+    unsafe {
+        let cur = CURRENT.load(Ordering::Relaxed);
+        let old = RQ.tasks[cur].sig_handlers[sig as usize];
+        RQ.tasks[cur].sig_handlers[sig as usize] = handler;
+        old as i64
+    }
+}
+
+
+/// Изменяет маску заблокированных сигналов текущего процесса (sigprocmask)
+/// Редактировал: CubeDev
+pub fn update_sigprocmask(how: u64, new_set: Option<u64>, old_set_ptr: *mut u64) -> i64 {
+    unsafe {
+        let cur = CURRENT.load(Ordering::Relaxed);
+        if !old_set_ptr.is_null() {
+            *old_set_ptr = RQ.tasks[cur].sig_mask;
+        }
+        if let Some(set_val) = new_set {
+            // SIGKILL (9) и SIGSTOP (19) не могут быть заблокированы
+            let sanitized = set_val & !((1u64 << 9) | (1u64 << 19));
+            match how {
+                0 => RQ.tasks[cur].sig_mask |= sanitized,  // SIG_BLOCK
+                1 => RQ.tasks[cur].sig_mask &= !sanitized, // SIG_UNBLOCK
+                2 => RQ.tasks[cur].sig_mask = sanitized,   // SIG_SETMASK
+                _ => return -22, // EINVAL
+            }
+        }
+    }
+    0
+}
+
+pub fn set_qos(pid: u64, qos: Qos) {
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if RQ.tasks[i].pid == pid && RQ.tasks[i].state != State::Free {
+                RQ.tasks[i].qos = qos;
+                RQ.tasks[i].base_priority = qos.base_priority();
+                RQ.tasks[i].priority = qos.base_priority();
+                RQ.tasks[i].reset_quantum();
+            }
+        }
+    }
+}
+
+fn read_cr3() -> u64 {
+    let cr3: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) cr3); }
+    cr3
 }

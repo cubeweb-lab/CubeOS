@@ -13,19 +13,113 @@ pub const SYS_WRITE:    u64 = 1;
 pub const SYS_OPEN:     u64 = 2;
 pub const SYS_CLOSE:    u64 = 3;
 pub const SYS_EXIT:     u64 = 5;
+pub const SYS_LSEEK:    u64 = 8;
+pub const SYS_MMAP:     u64 = 9;
+pub const SYS_MUNMAP:   u64 = 10;
 pub const SYS_GETDENTS: u64 = 11;
 pub const SYS_GETCWD:   u64 = 12;
 pub const SYS_CHDIR:    u64 = 13;
 pub const SYS_MKDIR:    u64 = 14;
-pub const SYS_UNLINK:   u64 = 34;
-pub const SYS_RENAME:   u64 = 82;
-pub const SYS_DEBUG:    u64 = 78;
-pub const SYS_EXEC:     u64 = 99;
-pub const SYS_FB_INFO:  u64 = 100;
-pub const SYS_FB_MAP:   u64 = 101;
-pub const SYS_LOAD_DRIVER: u64 = 102;
-pub const SYS_DRIVER_COUNT: u64 = 103;
-pub const SYS_DRIVER_INFO: u64 = 104;
+pub const SYS_BRK:      u64 = 15;
+pub const SYS_FCNTL:    u64 = 16;
+pub const SYS_STAT:     u64 = 17;
+pub const SYS_SIGACTION:   u64 = 18;
+pub const SYS_SIGPROCMASK: u64 = 19;
+pub const SYS_PIPE:        u64 = 22;
+pub const SYS_DUP:         u64 = 32;
+pub const SYS_DUP2:        u64 = 33;
+pub const SYS_UNLINK:      u64 = 34;
+pub const SYS_NANOSLEEP:   u64 = 35;
+pub const SYS_GETPID:      u64 = 39;
+pub const SYS_FSTAT:       u64 = 50;
+pub const SYS_CLONE:       u64 = 56;
+pub const SYS_FORK:        u64 = 57;
+pub const SYS_EXECVE:      u64 = 59;
+pub const SYS_WAIT4:       u64 = 61;
+pub const SYS_KILL:        u64 = 62;
+pub const SYS_DEBUG:         u64 = 78;
+pub const SYS_RENAME:        u64 = 82;
+pub const SYS_EXEC:          u64 = 99;
+pub const SYS_FB_INFO:       u64 = 100;
+pub const SYS_FB_MAP:        u64 = 101;
+pub const SYS_LOAD_DRIVER:   u64 = 102;
+pub const SYS_DRIVER_COUNT:  u64 = 103;
+pub const SYS_DRIVER_INFO:   u64 = 104;
+pub const SYS_GETPPID:       u64 = 110;
+pub const SYS_FUTEX:         u64 = 202;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+
+// Коды ошибок POSIX (возвращаются со знаком минус)
+// Редактировал: CubeDev
+const EPERM:  i64 = 1;
+const ENOENT: i64 = 2;
+const ESRCH:  i64 = 3;
+const EINTR:  i64 = 4;
+const EIO:    i64 = 5;
+const EBADF:  i64 = 9;
+const ECHILD: i64 = 10;
+const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const EMFILE: i64 = 24;
+const ESPIPE: i64 = 29;
+const EPIPE:  i64 = 32;
+const ENOSYS: i64 = 38;
+
+// Константы для lseek, mmap, fcntl и stat
+// Редактировал: CubeDev
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+
+const PROT_WRITE: u64 = 0x2;
+const MAP_FIXED:  u64 = 0x10;
+const MAP_ANON:   u64 = 0x20;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+
+/// Структура метаданных файла для stat/fstat (совместима с libc)
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct KernelStat {
+    pub st_dev:     u64,
+    pub st_ino:     u64,
+    pub st_mode:    u32,
+    pub st_nlink:   u32,
+    pub st_uid:     u32,
+    pub st_gid:     u32,
+    pub st_rdev:    u64,
+    pub st_size:    u64,
+    pub st_blksize: u64,
+    pub st_blocks:  u64,
+    pub st_atime:   i64,
+    pub st_mtime:   i64,
+    pub st_ctime:   i64,
+}
+
+/// Структура времени для clock_gettime и nanosleep
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TimeSpec {
+    pub tv_sec:  i64,
+    pub tv_nsec: i64,
+}
+
+#[inline]
+fn err(code: i64) -> u64 {
+    (-code) as u64
+}
 
 // open() flags
 const O_WRONLY:    u64 = 0o1;
@@ -40,6 +134,22 @@ const DT_REG: u8 = 8;
 const DT_DIR: u8 = 4;
 
 static mut KERNEL_RSP: u64 = 0;
+static mut USER_RSP:   u64 = 0;
+static mut USER_RIP:   u64 = 0;
+
+// Указатели кучи (brk) и анонимного mmap текущего процесса
+// Редактировал: CubeDev
+static mut BRK_CUR:   u64 = crate::vmm::USER_HEAP_START;
+static mut MMAP_NEXT: u64 = crate::vmm::USER_MMAP_BASE;
+
+/// Сбрасывает состояние пользовательской кучи и mmap перед запуском нового процесса
+/// Редактировал: CubeDev
+pub fn reset_process_memory() {
+    unsafe {
+        BRK_CUR = crate::vmm::USER_HEAP_START;
+        MMAP_NEXT = crate::vmm::USER_MMAP_BASE;
+    }
+}
 
 // Таблица fd
 const MAX_FD: usize = 16;
@@ -63,7 +173,41 @@ enum FdKind {
     Dir  { path: [u8; MAX_PATH], path_len: usize, pos: usize },
     // size — длина буфера, pos — текущая позиция записи
     Write { path: [u8; MAX_PATH], path_len: usize, size: usize, pos: usize },
+    PipeRead(usize),
+    PipeWrite(usize),
 }
+
+// Кольцевые буферы для POSIX-пайпов
+// Редактировал: CubeDev
+const MAX_PIPES: usize = 8;
+const PIPE_BUF_SIZE: usize = 1024;
+
+#[derive(Copy, Clone)]
+struct PipeSlot {
+    active: bool,
+    buf: [u8; PIPE_BUF_SIZE],
+    head: usize,
+    tail: usize,
+    len: usize,
+    readers: usize,
+    writers: usize,
+}
+
+impl PipeSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            buf: [0; PIPE_BUF_SIZE],
+            head: 0,
+            tail: 0,
+            len: 0,
+            readers: 0,
+            writers: 0,
+        }
+    }
+}
+
+static mut PIPES: [PipeSlot; MAX_PIPES] = [PipeSlot::empty(); MAX_PIPES];
 
 #[derive(Copy, Clone)]
 struct Fd { kind: FdKind }
@@ -128,7 +272,9 @@ pub fn init_syscall(kernel_rsp: u64) {
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
-        // r10 holds the user RSP until it is pushed onto this task's kernel stack.
+        // сохранить user RSP/RIP и положить user RSP на стек ядра
+        "mov [rip + {user_rsp}], rsp",
+        "mov [rip + {user_rip}], rcx",
         "mov r10, rsp",
         "mov rsp, [rip + {kernel_rsp}]",
         "push r10",
@@ -148,7 +294,10 @@ unsafe extern "C" fn syscall_entry() {
         "mov es, ax",
         "pop rax",
 
-        // System V: (num=rdi, a1=rsi, a2=rdx, a3=rcx)
+        // System V: (num=rdi, a1=rsi, a2=rdx, a3=rcx, a4=r8, a5=r9)
+        // Редактировал: CubeDev
+        "mov r9, r8",
+        "mov r8, r10",
         "mov rcx, rdx",
         "mov rdx, rsi",
         "mov rsi, rdi",
@@ -177,6 +326,8 @@ unsafe extern "C" fn syscall_entry() {
         "push rcx",
         "iretq",
 
+        user_rsp   = sym USER_RSP,
+        user_rip   = sym USER_RIP,
         kernel_rsp = sym KERNEL_RSP,
         handler    = sym syscall_dispatch,
     );
@@ -352,7 +503,9 @@ fn shifted(c: u8) -> u8 {
 // === Главный dispatcher ===
 
 #[no_mangle]
-extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+/*extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {*/
+// Закомментировал: CubeDev
+extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> u64 {
     match num {
         SYS_WRITE => {
             if a1 >= 3 {
@@ -368,30 +521,59 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                     crate::vesa_log::console_putc(byte);
                 }
                 a3
+            } else if (a1 as usize) < MAX_FD && a2 != 0 && a3 > 0 {
+                // Запись в открытый пайп
+                // Редактировал: CubeDev
+                let fd = a1 as usize;
+                unsafe {
+                    if let FdKind::PipeWrite(pid) = FDS[fd].kind {
+                        let p = &mut PIPES[pid];
+                        if p.readers == 0 {
+                            return err(EPIPE);
+                        }
+                        let src = a2 as *const u8;
+                        let max = (a3 as usize).min(PIPE_BUF_SIZE - p.len);
+                        for i in 0..max {
+                            p.buf[p.tail] = *src.add(i);
+                            p.tail = (p.tail + 1) % PIPE_BUF_SIZE;
+                            p.len += 1;
+                        }
+                        max as u64
+                    } else {
+                        err(EBADF)
+                    }
+                }
             } else { 0 }
         }
         SYS_READ => {
             let fd = a1 as usize;
             if a2 == 0 || a3 == 0 { return u64::MAX; }
 
-            // stdin — клавиатура (без sti/hlt!)
+            // stdin — клавиатура PS/2 и последовательный порт COM1
+            // Редактировал: CubeDev
             if fd == 0 {
                 // FIXME: validate a2/a3 with user_range_ok before writing
                 // keyboard bytes; this path currently trusts the destination.
                 let buf = a2 as *mut u8;
                 let max = a3 as usize;
                 let mut n = 0usize;
-                // Block until the first key arrives. IF is cleared on syscall entry, so it is enabled
-                // only here, after the kernel stack is in use: IRQs never land on the user stack.
                 while n < max {
-                    if let Some(sc) = crate::interrupts::keyboard_pop() {
-                        if let Some(ch) = key_to_ascii(sc) {
-                            unsafe { *buf.add(n) = ch; }
-                            n += 1;
-                            unsafe { crate::serial::send_byte(ch); }
-                            crate::vesa_log::console_putc(ch);
-                            if ch == b'\n' { break; }
+                    let next_ch = if let Some(sc) = crate::interrupts::keyboard_pop() {
+                        key_to_ascii(sc)
+                    } else if let Some(raw) = crate::serial::try_read_byte() {
+                        Some(if raw == b'\r' { b'\n' } else { raw })
+                    } else {
+                        None
+                    };
+
+                    if let Some(ch) = next_ch {
+                        unsafe {
+                            *buf.add(n) = ch;
+                            crate::serial::send_byte(ch);
                         }
+                        crate::vesa_log::console_putc(ch);
+                        n += 1;
+                        if ch == b'\n' { break; }
                     } else if n == 0 {
                         unsafe { core::arch::asm!("sti", "hlt", "cli") };
                     } else {
@@ -423,8 +605,25 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                         }
                     }
                     FdKind::Dir { .. } => 0,
+                    // Чтение из открытого пайпа
+                    // Редактировал: CubeDev
+                    FdKind::PipeRead(pid) => {
+                        let p = &mut PIPES[pid];
+                        if p.len == 0 {
+                            return 0;
+                        }
+                        let dst = a2 as *mut u8;
+                        let to_read = (a3 as usize).min(p.len);
+                        for i in 0..to_read {
+                            *dst.add(i) = p.buf[p.head];
+                            p.head = (p.head + 1) % PIPE_BUF_SIZE;
+                            p.len -= 1;
+                        }
+                        to_read as u64
+                    }
+                    FdKind::PipeWrite(_) => err(EBADF),
                     FdKind::Write { .. } => u64::MAX,
-                    FdKind::Free => u64::MAX,
+                    FdKind::Free => err(EBADF),
                 }
             }
         }
@@ -467,10 +666,27 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             if a1 < MAX_FD as u64 {
                 let fd = a1 as usize;
                 let result = unsafe { flush_write_fd(fd) };
-                unsafe { FDS[fd].kind = FdKind::Free };
+                unsafe {
+                    match FDS[fd].kind {
+                        FdKind::PipeRead(pid) => {
+                            PIPES[pid].readers = PIPES[pid].readers.saturating_sub(1);
+                            if PIPES[pid].readers == 0 && PIPES[pid].writers == 0 {
+                                PIPES[pid].active = false;
+                            }
+                        }
+                        FdKind::PipeWrite(pid) => {
+                            PIPES[pid].writers = PIPES[pid].writers.saturating_sub(1);
+                            if PIPES[pid].readers == 0 && PIPES[pid].writers == 0 {
+                                PIPES[pid].active = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    FDS[fd].kind = FdKind::Free;
+                }
                 return result;
             }
-            u64::MAX
+            err(EBADF)
         }
         SYS_RENAME => {
             // a1 = ptr to "old\0new", a2 = total length (matches cube_syscall::rename)
@@ -600,6 +816,9 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             crate::serial::send_string("\n[SYSCALL] EXIT, code=");
             print_u64(a1);
             crate::serial::send_string("\n");
+            if crate::sched::current_pid() != 0 {
+                crate::sched::exit_current_with_code(a1 as i32);
+            }
             unsafe {
                 asm!(
                     "mov rsp, {rsp}",
@@ -609,6 +828,559 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                      options(noreturn),
                 );
             }
+        }
+        // Перемещение смещения в открытом файле (lseek)
+        // Редактировал: CubeDev
+        SYS_LSEEK => {
+            let fd = a1 as usize;
+            let offset = a2 as i64;
+            let whence = a3;
+            if fd < 3 {
+                return err(ESPIPE);
+            }
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                match FDS[fd].kind {
+                    FdKind::File { path, path_len, size, offset: cur_off } => {
+                        let base: i64 = match whence {
+                            SEEK_SET => 0,
+                            SEEK_CUR => cur_off as i64,
+                            SEEK_END => size as i64,
+                            _ => return err(EINVAL),
+                        };
+                        let next = match base.checked_add(offset) {
+                            Some(v) if v >= 0 => v as u32,
+                            _ => return err(EINVAL),
+                        };
+                        FDS[fd].kind = FdKind::File { path, path_len, size, offset: next };
+                        next as u64
+                    }
+                    FdKind::Dir { .. } | FdKind::Write { .. } => err(EINVAL),
+                    FdKind::PipeRead(_) | FdKind::PipeWrite(_) => err(ESPIPE),
+                    FdKind::Free => err(EBADF),
+                }
+            }
+        }
+        // Управление границей кучи процесса (brk)
+        // Редактировал: CubeDev
+        SYS_BRK => {
+            let new_brk = a1;
+            unsafe {
+                if new_brk == 0 {
+                    return BRK_CUR;
+                }
+                if new_brk < crate::vmm::USER_HEAP_START || new_brk >= crate::vmm::USER_HEAP_LIMIT {
+                    return BRK_CUR;
+                }
+                let page_sz = crate::memory::PAGE_SIZE as u64;
+                let old_end = (BRK_CUR + page_sz - 1) & !(page_sz - 1);
+                let new_end = (new_brk + page_sz - 1) & !(page_sz - 1);
+                if new_end > old_end {
+                    let mut addr = old_end;
+                    while addr < new_end {
+                        if !crate::vmm::map_current_user_zeroed(addr, true) {
+                            return BRK_CUR;
+                        }
+                        addr += page_sz;
+                    }
+                } else if new_end < old_end {
+                    let mut addr = new_end;
+                    while addr < old_end {
+                        crate::vmm::unmap_current_user(addr);
+                        addr += page_sz;
+                    }
+                }
+                BRK_CUR = new_brk;
+                BRK_CUR
+            }
+        }
+        // Анонимное отображение страниц памяти (mmap)
+        // Редактировал: CubeDev
+        SYS_MMAP => {
+            let addr = a1;
+            let len = a2;
+            let prot = a3;
+            let flags = a4;
+            if len == 0 {
+                return err(EINVAL);
+            }
+            if (flags & MAP_ANON) == 0 && addr == 0 {
+                // Разрешаем анонимный mmap по умолчанию для простого выделения памяти
+            }
+            let page_sz = crate::memory::PAGE_SIZE as u64;
+            let pages = (len + page_sz - 1) / page_sz;
+            let writable = (prot & PROT_WRITE) != 0;
+            unsafe {
+                let base = if (flags & MAP_FIXED) != 0 && addr != 0 {
+                    if addr % page_sz != 0 {
+                        return err(EINVAL);
+                    }
+                    addr
+                } else {
+                    let aligned = (MMAP_NEXT + page_sz - 1) & !(page_sz - 1);
+                    if aligned + pages * page_sz >= crate::vmm::USER_MMAP_LIMIT {
+                        return err(ENOMEM);
+                    }
+                    MMAP_NEXT = aligned + pages * page_sz;
+                    aligned
+                };
+                for i in 0..pages {
+                    let va = base + i * page_sz;
+                    if !crate::vmm::is_current_user_mapped(va) {
+                        if !crate::vmm::map_current_user_zeroed(va, writable) {
+                            return err(ENOMEM);
+                        }
+                    }
+                }
+                base
+            }
+        }
+        // Освобождение отображённых страниц памяти (munmap)
+        // Редактировал: CubeDev
+        SYS_MUNMAP => {
+            let addr = a1;
+            let len = a2;
+            let page_sz = crate::memory::PAGE_SIZE as u64;
+            if len == 0 || addr % page_sz != 0 {
+                return err(EINVAL);
+            }
+            let pages = (len + page_sz - 1) / page_sz;
+            for i in 0..pages {
+                crate::vmm::unmap_current_user(addr + i * page_sz);
+            }
+            0
+        }
+        // Метаданные открытого дескриптора (fstat)
+        // Редактировал: CubeDev
+        SYS_FSTAT => {
+            let fd = a1 as usize;
+            let stat_ptr = a2;
+            if stat_ptr == 0 || !is_user_address(stat_ptr) {
+                return err(EFAULT);
+            }
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            let st = if fd < 3 {
+                KernelStat {
+                    st_dev: 0, st_ino: fd as u64, st_mode: S_IFCHR | 0o666,
+                    st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                    st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                }
+            } else {
+                unsafe {
+                    match FDS[fd].kind {
+                        FdKind::File { size, .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
+                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        },
+                        FdKind::Dir { .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFDIR | 0o755,
+                            st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        },
+                        FdKind::Write { size, .. } => KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
+                            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        },
+                        FdKind::PipeRead(pid) | FdKind::PipeWrite(pid) => KernelStat {
+                            st_dev: 0, st_ino: pid as u64, st_mode: 0o010600,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        },
+                        FdKind::Free => return err(EBADF),
+                    }
+                }
+            };
+            unsafe { core::ptr::write(stat_ptr as *mut KernelStat, st); }
+            0
+        }
+        // Метаданные файла по пути (stat)
+        // Редактировал: CubeDev
+        SYS_STAT => {
+            if a1 == 0 || a2 == 0 || a3 == 0 || !is_user_address(a3) {
+                return err(EFAULT);
+            }
+            let mut pathbuf = [0u8; MAX_PATH];
+            let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
+                Some(n) => n,
+                None => return err(EFAULT),
+            };
+            unsafe {
+                let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+                let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
+                    Some(r) => r,
+                    None => return err(ENOENT),
+                };
+                let abs_len = resolved.path_len as usize;
+                let info = match fs::stat(0, &resolved.path[..abs_len]) {
+                    Some(s) => s,
+                    None => return err(ENOENT),
+                };
+                let st = if info.is_dir != 0 {
+                    KernelStat {
+                        st_dev: 1, st_ino: 1, st_mode: S_IFDIR | 0o755,
+                        st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+                        st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                    }
+                } else {
+                    KernelStat {
+                        st_dev: 1, st_ino: 1, st_mode: S_IFREG | 0o644,
+                        st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: info.size as u64,
+                        st_blksize: 4096, st_blocks: ((info.size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                    }
+                };
+                core::ptr::write(a3 as *mut KernelStat, st);
+            }
+            0
+        }
+        // Управление флагами дескриптора (fcntl)
+        // Редактировал: CubeDev
+        SYS_FCNTL => {
+            let fd = a1 as usize;
+            let cmd = a2;
+            let arg = a3 as usize;
+            if fd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                if fd >= 3 {
+                    if let FdKind::Free = FDS[fd].kind {
+                        return err(EBADF);
+                    }
+                }
+                match cmd {
+                    F_DUPFD => {
+                        let start = arg.max(3);
+                        for i in start..MAX_FD {
+                            if let FdKind::Free = FDS[i].kind {
+                                FDS[i].kind = FDS[fd].kind;
+                                return i as u64;
+                            }
+                        }
+                        err(24) // EMFILE
+                    }
+                    F_GETFD | F_GETFL => 0,
+                    F_SETFD | F_SETFL => 0,
+                    _ => err(EINVAL),
+                }
+            }
+        }
+        // Идентификатор текущего процесса (getpid)
+        // Редактировал: CubeDev
+        SYS_GETPID => {
+            crate::sched::current_pid()
+        }
+        // Текущее время по таймеру APIC 100 Hz (clock_gettime)
+        // Редактировал: CubeDev
+        SYS_CLOCK_GETTIME => {
+            let tp_ptr = a2;
+            if tp_ptr == 0 || !is_user_address(tp_ptr) {
+                return err(EFAULT);
+            }
+            let ticks = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let ts = TimeSpec {
+                tv_sec: (ticks / 100) as i64,
+                tv_nsec: ((ticks % 100) * 10_000_000) as i64,
+            };
+            unsafe { core::ptr::write(tp_ptr as *mut TimeSpec, ts); }
+            0
+        }
+        // Пауза выполнения процесса (nanosleep)
+        // Редактировал: CubeDev
+        SYS_NANOSLEEP => {
+            let req_ptr = a1;
+            if req_ptr == 0 || !is_user_address(req_ptr) {
+                return err(EFAULT);
+            }
+            let req = unsafe { core::ptr::read(req_ptr as *const TimeSpec) };
+            if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
+                return err(EINVAL);
+            }
+            let wait_ticks = (req.tv_sec as u64) * 100 + ((req.tv_nsec as u64) + 9_999_999) / 10_000_000;
+            let start = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            let target = start + wait_ticks;
+            while crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) < target {
+                unsafe { core::arch::asm!("sti; hlt; cli"); }
+            }
+            0
+        }
+        // Создание однонаправленного канала (pipe)
+        // Редактировал: CubeDev
+        SYS_PIPE => {
+            if a1 == 0 || !is_user_address(a1) {
+                return err(EFAULT);
+            }
+            unsafe {
+                let mut pipe_idx = None;
+                for i in 0..MAX_PIPES {
+                    if !PIPES[i].active {
+                        PIPES[i] = PipeSlot::empty();
+                        PIPES[i].active = true;
+                        PIPES[i].readers = 1;
+                        PIPES[i].writers = 1;
+                        pipe_idx = Some(i);
+                        break;
+                    }
+                }
+                let pid = match pipe_idx {
+                    Some(p) => p,
+                    None => return err(EMFILE),
+                };
+                let rfd = match fd_alloc() {
+                    Some(f) => f,
+                    None => {
+                        PIPES[pid].active = false;
+                        return err(EMFILE);
+                    }
+                };
+                FDS[rfd].kind = FdKind::PipeRead(pid);
+                let wfd = match fd_alloc() {
+                    Some(f) => f,
+                    None => {
+                        FDS[rfd].kind = FdKind::Free;
+                        PIPES[pid].active = false;
+                        return err(EMFILE);
+                    }
+                };
+                FDS[wfd].kind = FdKind::PipeWrite(pid);
+                let dst = a1 as *mut i32;
+                *dst = rfd as i32;
+                *dst.add(1) = wfd as i32;
+            }
+            0
+        }
+        // Дублирование файлового дескриптора (dup)
+        // Редактировал: CubeDev
+        SYS_DUP => {
+            let oldfd = a1 as usize;
+            if oldfd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                if oldfd >= 3 {
+                    if let FdKind::Free = FDS[oldfd].kind {
+                        return err(EBADF);
+                    }
+                }
+                let newfd = match fd_alloc() {
+                    Some(f) => f,
+                    None => return err(EMFILE),
+                };
+                FDS[newfd].kind = FDS[oldfd].kind;
+                match FDS[newfd].kind {
+                    FdKind::PipeRead(pid) => PIPES[pid].readers += 1,
+                    FdKind::PipeWrite(pid) => PIPES[pid].writers += 1,
+                    _ => {}
+                }
+                newfd as u64
+            }
+        }
+        // Дублирование файлового дескриптора в указанный номер (dup2)
+        // Редактировал: CubeDev
+        SYS_DUP2 => {
+            let oldfd = a1 as usize;
+            let newfd = a2 as usize;
+            if oldfd >= MAX_FD || newfd >= MAX_FD {
+                return err(EBADF);
+            }
+            unsafe {
+                if oldfd >= 3 {
+                    if let FdKind::Free = FDS[oldfd].kind {
+                        return err(EBADF);
+                    }
+                }
+                if oldfd == newfd {
+                    return newfd as u64;
+                }
+                match FDS[newfd].kind {
+                    FdKind::PipeRead(pid) => PIPES[pid].readers = PIPES[pid].readers.saturating_sub(1),
+                    FdKind::PipeWrite(pid) => PIPES[pid].writers = PIPES[pid].writers.saturating_sub(1),
+                    _ => {}
+                }
+                FDS[newfd].kind = FDS[oldfd].kind;
+                match FDS[newfd].kind {
+                    FdKind::PipeRead(pid) => PIPES[pid].readers += 1,
+                    FdKind::PipeWrite(pid) => PIPES[pid].writers += 1,
+                    _ => {}
+                }
+                newfd as u64
+            }
+        }
+        // Идентификатор родительского процесса (getppid)
+        // Редактировал: CubeDev
+        SYS_GETPPID => {
+            crate::sched::current_ppid()
+        }
+        // Клонирование адресного пространства процесса (fork)
+        // Редактировал: CubeDev
+        SYS_FORK => {
+            let child_pml4 = match crate::vmm::clone_current_user_space() {
+                Some(p) => p,
+                None => return err(ENOMEM),
+            };
+            let kframe = match crate::memory::allocate_frame() {
+                Some(f) => f,
+                None => return err(ENOMEM),
+            };
+            let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
+            unsafe {
+                match crate::sched::spawn_user(
+                    child_pml4,
+                    USER_RIP,
+                    USER_RSP,
+                    kstack,
+                    1,
+                    crate::sched::Qos::Interactive,
+                    b"fork_child",
+                ) {
+                    Some(pid) => pid,
+                    None => {
+                        crate::memory::deallocate_frame(kframe);
+                        err(EAGAIN)
+                    }
+                }
+            }
+        }
+        // Создание потока в текущем адресном пространстве (clone)
+        // Редактировал: CubeDev
+        SYS_CLONE => {
+            let child_rip = a1;
+            let child_rsp = a2;
+            if child_rip == 0 || child_rsp == 0 || !is_user_address(child_rip) || !is_user_address(child_rsp) {
+                return err(EINVAL);
+            }
+            let kframe = match crate::memory::allocate_frame() {
+                Some(f) => f,
+                None => return err(ENOMEM),
+            };
+            let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
+            let cr3 = crate::sched::current_cr3();
+            match crate::sched::spawn_user(
+                cr3,
+                child_rip,
+                child_rsp,
+                kstack,
+                1,
+                crate::sched::Qos::Interactive,
+                b"thread",
+            ) {
+                Some(pid) => pid,
+                None => {
+                    crate::memory::deallocate_frame(kframe);
+                    err(EAGAIN)
+                }
+            }
+        }
+        // Замена образа текущего процесса новым ELF-файлом (execve)
+        // Редактировал: CubeDev
+        SYS_EXECVE => {
+            if a1 == 0 || a2 == 0 {
+                return err(EFAULT);
+            }
+            let mut pathbuf = [0u8; 256];
+            let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
+                Some(n) => n,
+                None => return err(EFAULT),
+            };
+            let path_str = match core::str::from_utf8(&pathbuf[..pathlen]) {
+                Ok(s) => s,
+                Err(_) => return err(EINVAL),
+            };
+            let program_buf = unsafe { &mut crate::loader::PROGRAM_BUF.0 };
+            let size = match crate::fs::read(0, &pathbuf[..pathlen], 0, program_buf) {
+                Some(n) => n,
+                None => return err(ENOENT),
+            };
+            let mut aspace = match crate::vmm::AddressSpace::new() {
+                Some(a) => a,
+                None => return err(ENOMEM),
+            };
+            match crate::loader::spawn_program(&mut aspace, &program_buf[..size], path_str, crate::sched::Qos::Interactive) {
+                Some(pid) => pid,
+                None => {
+                    crate::vmm::destroy_pml4(aspace.pml4_phys());
+                    err(ENOENT)
+                }
+            }
+        }
+        // Ожидание завершения дочернего процесса (waitpid / wait4)
+        // Редактировал: CubeDev
+        SYS_WAIT4 => {
+            let pid = a1 as i64;
+            let status_ptr = a2 as *mut i32;
+            if a2 != 0 && !is_user_address(a2) {
+                return err(EFAULT);
+            }
+            let ret = crate::sched::wait_pid(pid, status_ptr, a3);
+            if ret < 0 { err(-ret) } else { ret as u64 }
+        }
+        // Быстрый пользовательский мьютекс (futex: FUTEX_WAIT=0, FUTEX_WAKE=1)
+        // Редактировал: CubeDev
+        SYS_FUTEX => {
+            let uaddr = a1;
+            let op = a2 & 0x7F;
+            let val = a3 as u32;
+            if uaddr == 0 || !is_user_address(uaddr) || (uaddr & 3) != 0 {
+                return err(EFAULT);
+            }
+            let atom = unsafe { &*(uaddr as *const core::sync::atomic::AtomicU32) };
+            match op {
+                0 => {
+                    // FUTEX_WAIT: уступаем кванты, пока значение совпадает с ожидаемым
+                    if atom.load(core::sync::atomic::Ordering::Acquire) != val {
+                        return err(EAGAIN);
+                    }
+                    let mut spins = 0u32;
+                    while atom.load(core::sync::atomic::Ordering::Acquire) == val && spins < 1000 {
+                        crate::sched::tick();
+                        unsafe { asm!("sti; hlt; cli"); }
+                        spins += 1;
+                    }
+                    0
+                }
+                1 => {
+                    // FUTEX_WAKE: пробуждаем планировщик
+                    crate::sched::tick();
+                    a3
+                }
+                _ => err(ENOSYS),
+            }
+        }
+        // Отправка сигнала процессу (kill)
+        // Редактировал: CubeDev
+        SYS_KILL => {
+            let ret = crate::sched::send_signal(a1, a2 as u32);
+            if ret < 0 { err(-ret) } else { 0 }
+        }
+        // Регистрация обработчика сигнала (sigaction)
+        // Редактировал: CubeDev
+        SYS_SIGACTION => {
+            let ret = crate::sched::set_sigaction(a1 as u32, a2);
+            if ret < 0 { err(-ret) } else { ret as u64 }
+        }
+        // Изменение маски сигналов (sigprocmask)
+        // Редактировал: CubeDev
+        SYS_SIGPROCMASK => {
+            let how = a1;
+            let new_set = if a2 != 0 {
+                if !is_user_address(a2) { return err(EFAULT); }
+                Some(unsafe { *(a2 as *const u64) })
+            } else {
+                None
+            };
+            let old_ptr = if a3 != 0 {
+                if !is_user_address(a3) { return err(EFAULT); }
+                a3 as *mut u64
+            } else {
+                core::ptr::null_mut()
+            };
+            let ret = crate::sched::update_sigprocmask(how, new_set, old_ptr);
+            if ret < 0 { err(-ret) } else { 0 }
         }
         SYS_FB_INFO => {
             let size = core::mem::size_of::<crate::fb::FbInfo>();
@@ -744,7 +1516,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             crate::serial::send_string("[SYSCALL] unknown num=");
             print_u64(num);
             crate::serial::send_string("\n");
-            0
+            err(ENOSYS)
         }
     }
 }

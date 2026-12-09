@@ -52,6 +52,15 @@ pub struct Task {
     pub cr3: u64,
     pub user_rsp: u64,
     pub user_rip: u64,
+    /// Идентификатор родительского процесса (PPID) и код завершения
+    /// Редактировал: CubeDev
+    pub ppid: u64,
+    pub exit_code: i32,
+    /// Битовая маска ожидающих и заблокированных сигналов POSIX (1..31)
+    /// Редактировал: CubeDev
+    pub sig_pending: u64,
+    pub sig_mask: u64,
+    pub sig_handlers: [u64; 32],
     pub name: [u8; 16],
 }
 
@@ -62,6 +71,8 @@ impl Task {
             base_priority: 0, priority: 0, quantum: 0, ticks_waited: 0,
             stack_base: 0, stack_pages: 0,
             cr3: 0, user_rsp: 0, user_rip: 0,
+            ppid: 0, exit_code: 0,
+            sig_pending: 0, sig_mask: 0, sig_handlers: [0; 32],
             name: [0; 16],
         }
     }

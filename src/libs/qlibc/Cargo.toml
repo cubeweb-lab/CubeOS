@@ -1,0 +1,17 @@
+[package]
+name = "qlibc"
+version = "0.1.0"
+edition = "2021"
+authors = ["CubeDev"]
+description = "qvkap POSIX-oriented C library subset (qlibc) for CubeOS (#![no_std])"
+
+[features]
+standalone = []
+
+[dependencies]
+cube_syscall = { path = "../cube_syscall" }
+libm = { path = "../libm" }
+
+[lib]
+crate-type = ["rlib"]
+path = "src/lib.rs"

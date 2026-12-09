@@ -2,9 +2,9 @@ use crate::fs::FSManager;
 use crate::vmm::{AddressSpace, USER_LIMIT};
 use crate::sched::{self, Qos};
 
-// TODO: map ELF segments directly from the filesystem instead of copying the
-// whole image into this buffer; it caps executables at 64 KiB.
-pub const MAX_PROGRAM_SIZE: usize = 65536;
+// Буфер загрузки ELF расширен до 2 МБ для поддержки крупных C-программ и BusyBox
+// Редактировал: CubeDev
+pub const MAX_PROGRAM_SIZE: usize = 2 * 1024 * 1024;
 
 #[repr(C, align(4096))]
 pub struct ProgramBuf(pub [u8; MAX_PROGRAM_SIZE]);

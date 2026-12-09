@@ -111,6 +111,161 @@ pub fn unlink(path: &[u8]) -> isize {
     syscall2(SYS_UNLINK, path.as_ptr() as usize, path.len()) as isize
 }
 
+/// Структура метаданных файла для stat/fstat
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct KernelStat {
+    pub st_dev:     u64,
+    pub st_ino:     u64,
+    pub st_mode:    u32,
+    pub st_nlink:   u32,
+    pub st_uid:     u32,
+    pub st_gid:     u32,
+    pub st_rdev:    u64,
+    pub st_size:    u64,
+    pub st_blksize: u64,
+    pub st_blocks:  u64,
+    pub st_atime:   i64,
+    pub st_mtime:   i64,
+    pub st_ctime:   i64,
+}
+
+/// Структура времени для clock_gettime и nanosleep
+/// Редактировал: CubeDev
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct TimeSpec {
+    pub tv_sec:  i64,
+    pub tv_nsec: i64,
+}
+
+
+pub fn lseek(fd: usize, offset: isize, whence: usize) -> isize {
+    syscall3(SYS_LSEEK, fd, offset as usize, whence) as isize
+}
+
+
+pub fn brk(addr: usize) -> usize {
+    syscall1(SYS_BRK, addr)
+}
+
+
+pub fn mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: isize) -> isize {
+    syscall5(SYS_MMAP, addr, len, prot, flags, fd as usize) as isize
+}
+
+
+pub fn munmap(addr: usize, len: usize) -> isize {
+    syscall2(SYS_MUNMAP, addr, len) as isize
+}
+
+
+pub fn fstat(fd: usize, st: &mut KernelStat) -> isize {
+    syscall2(SYS_FSTAT, fd, st as *mut KernelStat as usize) as isize
+}
+
+
+pub fn stat(path: &[u8], st: &mut KernelStat) -> isize {
+    syscall3(SYS_STAT, path.as_ptr() as usize, path.len(), st as *mut KernelStat as usize) as isize
+}
+
+
+pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
+    syscall3(SYS_FCNTL, fd, cmd, arg) as isize
+}
+
+
+pub fn getpid() -> isize {
+    syscall0(SYS_GETPID) as isize
+}
+
+
+pub fn clock_gettime(clock_id: usize, tp: &mut TimeSpec) -> isize {
+    syscall2(SYS_CLOCK_GETTIME, clock_id, tp as *mut TimeSpec as usize) as isize
+}
+
+
+pub fn nanosleep(req: &TimeSpec, rem: Option<&mut TimeSpec>) -> isize {
+    let rem_ptr = match rem {
+        Some(r) => r as *mut TimeSpec as usize,
+        None => 0,
+    };
+    syscall2(SYS_NANOSLEEP, req as *const TimeSpec as usize, rem_ptr) as isize
+}
+
+
+pub fn pipe(fds: &mut [i32; 2]) -> isize {
+    syscall1(SYS_PIPE, fds.as_mut_ptr() as usize) as isize
+}
+
+
+pub fn dup(oldfd: usize) -> isize {
+    syscall1(SYS_DUP, oldfd) as isize
+}
+
+
+pub fn dup2(oldfd: usize, newfd: usize) -> isize {
+    syscall2(SYS_DUP2, oldfd, newfd) as isize
+}
+
+
+pub fn getppid() -> isize {
+    syscall0(SYS_GETPPID) as isize
+}
+
+
+pub fn fork() -> isize {
+    syscall0(SYS_FORK) as isize
+}
+
+
+pub fn clone(entry: usize, stack_top: usize) -> isize {
+    syscall2(SYS_CLONE, entry, stack_top) as isize
+}
+
+
+pub fn execve(path: &[u8]) -> isize {
+    syscall2(SYS_EXECVE, path.as_ptr() as usize, path.len()) as isize
+}
+
+
+pub fn waitpid(pid: isize, status: Option<&mut i32>, options: usize) -> isize {
+    let status_ptr = match status {
+        Some(s) => s as *mut i32 as usize,
+        None => 0,
+    };
+    syscall3(SYS_WAIT4, pid as usize, status_ptr, options) as isize
+}
+
+
+pub fn futex(uaddr: *const u32, op: usize, val: u32) -> isize {
+    syscall3(SYS_FUTEX, uaddr as usize, op, val as usize) as isize
+}
+
+
+pub fn kill(pid: usize, sig: u32) -> isize {
+    syscall2(SYS_KILL, pid, sig as usize) as isize
+}
+
+
+pub fn sigaction(sig: u32, handler: usize) -> isize {
+    syscall2(SYS_SIGACTION, sig as usize, handler) as isize
+}
+
+
+pub fn sigprocmask(how: usize, set: Option<&u64>, oldset: Option<&mut u64>) -> isize {
+    let set_ptr = match set {
+        Some(s) => s as *const u64 as usize,
+        None => 0,
+    };
+    let old_ptr = match oldset {
+        Some(o) => o as *mut u64 as usize,
+        None => 0,
+    };
+    syscall3(SYS_SIGPROCMASK, how, set_ptr, old_ptr) as isize
+}
+
 // The kernel takes both paths in one buffer, "old\0new", so the call stays within three arguments.
 pub fn rename(old: &[u8], new: &[u8]) -> isize {
     let mut buf = [0u8; 512];
@@ -122,6 +277,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> isize {
     let total = old.len() + 1 + new.len();
     syscall2(SYS_RENAME, buf.as_ptr() as usize, total) as isize
 }
+
 pub fn load_driver(path: &[u8]) -> isize {
     syscall2(SYS_LOAD_DRIVER, path.as_ptr() as usize, path.len()) as isize
 }
@@ -138,6 +294,7 @@ pub fn driver_info(index: usize, info: &mut DriverInfo) -> isize {
         core::mem::size_of::<DriverInfo>(),
     ) as isize
 }
+
 /// Packs NUL-separated arguments and starts a new user task.
 pub fn exec(args: &[&[u8]]) -> isize {
     let mut buf = [0u8; 512];

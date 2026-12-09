@@ -13,6 +13,13 @@ use x86_64::{PhysAddr, VirtAddr};
 pub const USER_BASE: u64 = 0x0000_0000_0040_0000;
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 
+// Границы пользовательской кучи (brk) и области mmap в виртуальном пространстве
+// Редактировал: CubeDev
+pub const USER_HEAP_START: u64 = 0x0000_0100_0000_0000;
+pub const USER_HEAP_LIMIT: u64 = 0x0000_0200_0000_0000;
+pub const USER_MMAP_BASE: u64  = 0x0000_0200_0000_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x0000_0400_0000_0000;
+
 const ENTRIES: usize = 512;
 const PD_SIZE: u64 = 0x20_0000;
 const GIB: u64 = 1 << 30;
@@ -303,6 +310,139 @@ impl AddressSpace {
             }
         }
     }
+
+    /// Освобождает одну пользовательскую страницу и снимает отображение в текущей таблице
+    /// Редактировал: CubeDev
+    fn unmap_leaf(&mut self, virt: u64) -> bool {
+        if !in_user_range(virt) || virt % memory::PAGE_SIZE as u64 != 0 {
+            return false;
+        }
+
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+        let mut mapper = self.mapper();
+        if let Ok((frame, flush)) = mapper.unmap(page) {
+            flush.flush();
+            if !crate::fb::is_fb_frame(frame.start_address().as_u64()) {
+                memory::deallocate_frame(frame);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+
+/// Выделяет и отображает нулевую страницу в текущем пользовательском адресном пространстве
+/// Редактировал: CubeDev
+pub fn map_current_user_zeroed(virt: u64, writable: bool) -> bool {
+    let (pml4, _) = Cr3::read();
+    let mut current = AddressSpace { pml4 };
+    let ok = current.map_user_zeroed(virt, writable).is_some();
+    core::mem::forget(current);
+    ok
+}
+
+
+/// Снимает отображение страницы в текущем пользовательском адресном пространстве
+/// Редактировал: CubeDev
+pub fn unmap_current_user(virt: u64) -> bool {
+    let (pml4, _) = Cr3::read();
+    let mut current = AddressSpace { pml4 };
+    let ok = current.unmap_leaf(virt);
+    core::mem::forget(current);
+    ok
+}
+
+
+/// Проверяет, отображена ли виртуальная страница в текущем пространстве
+/// Редактировал: CubeDev
+pub fn is_current_user_mapped(virt: u64) -> bool {
+    let (pml4, _) = Cr3::read();
+    let current = AddressSpace { pml4 };
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+    let mapped = current.mapper().translate_page(page).is_ok();
+    core::mem::forget(current);
+    mapped
+}
+
+
+/// Клонирует все пользовательские страницы (слоты PML4 0..USER_SLOTS, кроме huge-страниц ядра) для fork
+/// Редактировал: CubeDev
+pub fn clone_current_user_space() -> Option<u64> {
+    let (src_pml4, _) = Cr3::read();
+    let mut dst = AddressSpace::new()?;
+
+    for i4 in 0..USER_SLOTS {
+        let e4 = read_entry(src_pml4, i4);
+        if !e4.flags().contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        let pdpt = match e4.frame() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+
+        for i3 in 0..ENTRIES {
+            let e3 = read_entry(pdpt, i3);
+            if !e3.flags().contains(PageTableFlags::PRESENT) || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+                continue;
+            }
+            let pd = match e3.frame() {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+
+            for i2 in 0..ENTRIES {
+                let e2 = read_entry(pd, i2);
+                if !e2.flags().contains(PageTableFlags::PRESENT) || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    continue;
+                }
+                let pt = match e2.frame() {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+
+                for i1 in 0..ENTRIES {
+                    let e1 = read_entry(pt, i1);
+                    if !e1.flags().contains(PageTableFlags::PRESENT) {
+                        continue;
+                    }
+                    let virt = ((i4 as u64) << 39)
+                        | ((i3 as u64) << 30)
+                        | ((i2 as u64) << 21)
+                        | ((i1 as u64) << 12);
+                    if virt < USER_BASE {
+                        continue;
+                    }
+                    let src_frame = match e1.frame() {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    };
+                    let writable = e1.flags().contains(PageTableFlags::WRITABLE);
+
+                    let dst_frame = match dst.map_user_zeroed(virt, writable) {
+                        Some(f) => f,
+                        None => {
+                            destroy_pml4(dst.pml4_phys());
+                            core::mem::forget(dst);
+                            return None;
+                        }
+                    };
+
+                    let src_va = (PHYS_MAP_BASE + src_frame.start_address().as_u64()) as *const u8;
+                    let dst_va = (PHYS_MAP_BASE + dst_frame.start_address().as_u64()) as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src_va, dst_va, memory::PAGE_SIZE);
+                    }
+                }
+            }
+        }
+    }
+
+    let pml4_phys = dst.pml4_phys();
+    core::mem::forget(dst);
+    Some(pml4_phys)
 }
 
 /// Frees a process PML4 and every table and frame below it. Only slots that
