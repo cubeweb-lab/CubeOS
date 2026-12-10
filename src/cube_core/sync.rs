@@ -59,6 +59,8 @@ impl Drop for IrqGuard<'_> {
         irq_restore(self.flags);
     }
 }
+/// Serializes complete console lines across kernel logs and user tasks.
+pub static CONSOLE_LOCK: IrqLock = IrqLock::new();
 
 #[inline]
 fn irq_save() -> u64 {

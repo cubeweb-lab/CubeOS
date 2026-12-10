@@ -35,6 +35,7 @@ mod fb;
 mod uptime;
 mod cpuinfo;
 mod hostinfo;
+mod net;
 
 use multiboot::MultibootInfo;
 use core::arch::asm;
@@ -234,6 +235,11 @@ pub extern "C" fn rust_main(magic: u32, info_addr: u32) -> ! {
         loop { unsafe { core::arch::asm!("cli; hlt") } }
     }
     serial::log_ok("Kernel heap initialized");
+    if net::init() {
+        serial::log_ok("e1000 network controller initialized");
+    } else {
+        serial::log_warn("e1000 network controller unavailable");
+    }
 
     // 9. IDT
     unsafe { idt::init_idt(); }

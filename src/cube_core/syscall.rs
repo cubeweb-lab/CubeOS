@@ -26,6 +26,15 @@ pub const SYS_FB_MAP:   u64 = 101;
 pub const SYS_LOAD_DRIVER: u64 = 102;
 pub const SYS_DRIVER_COUNT: u64 = 103;
 pub const SYS_DRIVER_INFO: u64 = 104;
+pub const SYS_NET_INIT: u64 = 105;
+pub const SYS_NET_RX:   u64 = 106;
+pub const SYS_NET_TX:   u64 = 107;
+pub const SYS_NET_MAC:  u64 = 108;
+pub const SYS_UPTIME_MS: u64 = 109;
+pub const SYS_NET_REQUEST: u64 = 110;
+pub const SYS_NET_TAKE_REQUEST: u64 = 111;
+pub const SYS_NET_RESULT: u64 = 112;
+pub const SYS_NET_TAKE_RESULT: u64 = 113;
 
 // open() flags
 const O_WRONLY:    u64 = 0o1;
@@ -229,6 +238,7 @@ fn print_u64(mut n: u64) {
 
 fn scancode_to_ascii(sc: u8) -> Option<u8> {
     if sc & 0x80 != 0 { return None; }
+    if sc == 0x5A { return Some(b'\n'); }
     const MAP: [u8; 0x3A] = [
         0, 0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0',
         b'-', b'=', 0, 0,
@@ -362,6 +372,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 // FIXME: validate a2/a3 with user_range_ok first; otherwise a
                 // bad pointer can make the kernel read and echo kernel memory.
                 let ptr = a2 as *const u8;
+                let _guard = crate::sync::CONSOLE_LOCK.lock();
                 for i in 0..a3 as usize {
                     let byte = unsafe { *ptr.add(i) };
                     crate::serial::send_byte(byte);
@@ -388,6 +399,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                         if let Some(ch) = key_to_ascii(sc) {
                             unsafe { *buf.add(n) = ch; }
                             n += 1;
+                            let _guard = crate::sync::CONSOLE_LOCK.lock();
                             unsafe { crate::serial::send_byte(ch); }
                             crate::vesa_log::console_putc(ch);
                             if ch == b'\n' { break; }
@@ -739,6 +751,63 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 core::ptr::copy_nonoverlapping(info.as_ptr(), a2 as *mut u8, info.len());
             }
             0
+        }
+        SYS_NET_INIT => {
+            if crate::net::init() { 0 } else { u64::MAX }
+        }
+        SYS_NET_RX => {
+            if a1 == 0 || a2 == 0 || a2 > 2048 || !user_range_ok(a1, a2 as usize) {
+                return u64::MAX;
+            }
+            let out = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, a2 as usize) };
+            crate::net::receive(out) as u64
+        }
+        SYS_NET_TX => {
+            if a1 == 0 || a2 == 0 || a2 > 2048 || !user_range_ok(a1, a2 as usize) {
+                return u64::MAX;
+            }
+            let frame = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2 as usize) };
+            if crate::net::send(frame) { 0 } else { u64::MAX }
+        }
+        SYS_NET_MAC => {
+            if !user_range_ok(a1, 6) {
+                return u64::MAX;
+            }
+            match crate::net::mac() {
+                Some(mac) => {
+                    unsafe { core::ptr::copy_nonoverlapping(mac.as_ptr(), a1 as *mut u8, 6) };
+                    0
+                }
+                None => u64::MAX,
+            }
+        }
+        SYS_UPTIME_MS => crate::uptime::ticks() * (1000 / crate::uptime::TICK_HZ),
+        SYS_NET_REQUEST | SYS_NET_RESULT => {
+            if a1 == 0 || a2 == 0 || a2 as usize > crate::net::IPC_BUFFER_SIZE
+                || !user_range_ok(a1, a2 as usize)
+            {
+                return u64::MAX;
+            }
+            let data = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2 as usize) };
+            let ok = if num == SYS_NET_REQUEST {
+                crate::net::set_request(data)
+            } else {
+                crate::net::set_result(data)
+            };
+            if ok { 0 } else { u64::MAX }
+        }
+        SYS_NET_TAKE_REQUEST | SYS_NET_TAKE_RESULT => {
+            if a1 == 0 || a2 == 0 || a2 as usize > crate::net::IPC_BUFFER_SIZE
+                || !user_range_ok(a1, a2 as usize)
+            {
+                return u64::MAX;
+            }
+            let out = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, a2 as usize) };
+            if num == SYS_NET_TAKE_REQUEST {
+                crate::net::take_request(out) as u64
+            } else {
+                crate::net::take_result(out) as u64
+            }
         }
         _ => {
             crate::serial::send_string("[SYSCALL] unknown num=");

@@ -34,16 +34,20 @@ impl RunQueue {
     }
 
     pub fn highest_ready(&self) -> Option<usize> {
-        if self.bitmap == 0 { return None; }
-        let prio = 127 - self.bitmap.leading_zeros() as u32;
+        let mut best: Option<usize> = None;
         for i in 0..MAX_TASKS {
-            if self.tasks[i].state == State::Ready
-                && self.tasks[i].priority as u32 == prio
-                {
-                    return Some(i);
-                }
+            if self.tasks[i].state != State::Ready {
+                continue;
+            }
+            let better = match best {
+                Some(b) => self.tasks[i].priority > self.tasks[b].priority,
+                None => true,
+            };
+            if better {
+                best = Some(i);
+            }
         }
-        None
+        best
     }
 
     pub fn set_ready_bit(&mut self, prio: u8) {

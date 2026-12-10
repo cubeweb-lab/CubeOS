@@ -43,7 +43,7 @@ fn read_line(buf: &mut [u8; MAX_LINE]) -> usize {
             continue;
         }
         match b[0] {
-            b'\n' => return len,
+            b'\n' | b'\r' => return len,
             0x08 => {
                 if len > 0 {
                     len -= 1;
@@ -93,9 +93,35 @@ fn cmd_version() {
     out("There is NO WARRANTY, to the extent permitted by law.\n");
 }
 
+
+fn cmd_ping(host: &str) {
+    let mut request = [0u8; 256];
+    let prefix = b"ping ";
+    if prefix.len() + host.len() > request.len() {
+        err("ping: host too long\n");
+        return;
+    }
+    request[..prefix.len()].copy_from_slice(prefix);
+    request[prefix.len()..prefix.len() + host.len()].copy_from_slice(host.as_bytes());
+    if !sys::net::request(&request[..prefix.len() + host.len()]) {
+        err("ping: netd not available\n");
+        return;
+    }
+    let deadline = sys::uptime_ms() + 10000;
+    let mut result = [0u8; 256];
+    while sys::uptime_ms() < deadline {
+        let n = sys::net::take_result(&mut result);
+        if n > 0 {
+            emit(&result[..n]);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    err("ping: timeout waiting for netd\n");
+}
 fn cmd_help() {
     out("commands: help, echo [text] [> file | >> file], pwd, cd <dir>, ls [dir], cat <file>,\n");
-    out("     version, touch <file>, cp <src> <dst>, mv <src> <dst>, mkdir <dir>, rm <file>, exit\n");
+    out("     version, touch <file>, cp <src> <dst>, mv <src> <dst>, mkdir <dir>, rm <file>, ping <host>, exit\n");
 }
 
 fn write_text(fd: isize, args: &[&str]) {
@@ -320,6 +346,10 @@ fn run(args: &[&str]) -> bool {
         "version" => cmd_version(),
         "echo" => cmd_echo(&args[1..]),
         "pwd" => cmd_pwd(),
+        "ping" => match args.get(1) {
+            Some(host) => cmd_ping(host),
+            None => err("usage: ping <host>\n"),
+        },
         "v" => cmd_v(),
         "cd" => {
             let target = args.get(1).copied().unwrap_or("/");

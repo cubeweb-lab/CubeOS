@@ -54,6 +54,14 @@ impl VesaLogger {
         }
     }
 
+    fn clear_row(&mut self, y: usize) {
+        let mut x = 0;
+        while x + font::FONT_WIDTH <= self.width {
+            self.draw_char(x, y, b' ');
+            x += font::FONT_WIDTH;
+        }
+    }
+
     pub fn write_string(&mut self, s: &str) {
         for byte in s.bytes() {
             self.write_byte(byte);
@@ -65,6 +73,7 @@ impl VesaLogger {
             b'\n' => {
                 self.x = 0;
                 self.y += font::FONT_HEIGHT;
+                self.clear_row(self.y);
             }
             b'\r' => {
                 self.x = 0;
@@ -163,16 +172,18 @@ pub fn console_reset() {
 }
 
 pub fn console_write_string(s: &str) {
+    let _guard = crate::sync::CONSOLE_LOCK.lock();
     unsafe {
-        if let Some(ref mut console) = CONSOLE {
+        if let Some(console) = &mut CONSOLE {
             console.write_string(s);
         }
     }
 }
 
 pub fn console_log(level: &str, msg: &str) {
+    let _guard = crate::sync::CONSOLE_LOCK.lock();
     unsafe {
-        if let Some(ref mut console) = CONSOLE {
+        if let Some(console) = &mut CONSOLE {
             console.log(level, msg);
         }
     }

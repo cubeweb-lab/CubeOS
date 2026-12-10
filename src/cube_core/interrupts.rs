@@ -25,6 +25,7 @@ fn outb(port: u16, val: u8) {
     unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") val) }
 }
 
+
 /// Ремап PIC: IRQ 0-7 → 0x20-0x27, IRQ 8-15 → 0x28-0x2F
 pub fn remap_pic() {
     if PIC_REMAPPED.swap(true, Ordering::Relaxed) {

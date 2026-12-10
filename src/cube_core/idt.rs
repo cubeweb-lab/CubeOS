@@ -197,6 +197,7 @@ extern "C" fn keyboard_body() {
         crate::interrupts::keyboard_push(sc);
     }
     crate::apic::eoi();
+    unsafe { core::arch::asm!("out 0x20, al", in("al") 0x20u8); }
 }
 
 // ===== Заглушка для прочих IRQ =====
