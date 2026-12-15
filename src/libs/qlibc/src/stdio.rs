@@ -16,6 +16,10 @@ pub struct File {
     pub fd: i32,
     pub error: i32,
     pub eof: i32,
+    /// Отложенный символ из ungetc (значение + 1, 0 — пусто).
+    pub ungetc: i32,
+    /// 1, если поток владеет дескриптором и должен закрыть его.
+    pub owns_fd: i32,
 }
 
 
@@ -103,6 +107,8 @@ pub unsafe extern "C" fn fopen(path: *const u8, mode: *const u8) -> *mut File {
     (*stream).fd = fd;
     (*stream).error = 0;
     (*stream).eof = 0;
+    (*stream).ungetc = 0;
+    (*stream).owns_fd = 1;
     stream
 }
 
@@ -197,7 +203,33 @@ pub unsafe extern "C" fn fclose(stream: *mut File) -> i32 {
         return EOF;
     }
 
+    let owns = (*stream).owns_fd != 0;
+    if !owns {
+        // stdin/stdout/stderr — статические потоки, их нельзя освобождать.
+        return 0;
+    }
     let ret = close((*stream).fd);
     free(stream as *mut u8);
     if ret < 0 { EOF } else { 0 }
+}
+
+
+/// Переименовывает файл
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn rename(oldpath: *const u8, newpath: *const u8) -> i32 {
+    if oldpath.is_null() || newpath.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let old_len = strlen(oldpath);
+    let new_len = strlen(newpath);
+    let old = core::slice::from_raw_parts(oldpath, old_len);
+    let new = core::slice::from_raw_parts(newpath, new_len);
+    crate::errno::check_syscall(cube_syscall::rename(old, new)) as i32
+}
+
+/// Удаляет файл
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn remove(path: *const u8) -> i32 {
+    crate::unistd::unlink(path)
 }

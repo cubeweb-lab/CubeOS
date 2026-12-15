@@ -4,8 +4,22 @@
 
 .global setjmp
 .global longjmp
+.global __cube_pthread_trampoline
 
 .section .text
+
+// Точка входа нового потока (clone выставляет RIP сюда, RSP = вершина стека).
+// На стеке заранее лежит пара: [rsp] = start_routine, [rsp+8] = arg.
+// Редактировал: CubeDev
+__cube_pthread_trampoline:
+    movq (%rsp), %r11
+    movq 8(%rsp), %rdi
+    andq $-16, %rsp
+    call *%r11
+    movl %eax, %edi
+    call exit
+    hlt
+
 setjmp:
     movq %rbx, 0(%rdi)
     movq %rbp, 8(%rdi)

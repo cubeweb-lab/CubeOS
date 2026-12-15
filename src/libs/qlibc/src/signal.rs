@@ -61,3 +61,67 @@ pub unsafe extern "C" fn sigprocmask(how: i32, set: *const u64, oldset: *mut u64
 
     check_syscall(cube_syscall::sigprocmask(how as usize, set_opt, old_opt)) as i32
 }
+
+
+/// Отправляет сигнал группе процессов
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn killpg(pgrp: i32, sig: i32) -> i32 {
+    if pgrp <= 0 {
+        set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    kill(pgrp, sig)
+}
+
+/// Возвращает набор ожидающих сигналов
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn sigpending(set: *mut u64) -> i32 {
+    if set.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    *set = 0;
+    0
+}
+
+/// Ожидает сигнал из набора
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn sigwait(_set: *const u64, sig: *mut i32) -> i32 {
+    if sig.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    *sig = 0;
+    set_errno(crate::errno::ENOSYS);
+    -1
+}
+
+/// Ожидает сигнал с дополнительной информацией
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn sigwaitinfo(_set: *const u64, _info: *mut u8) -> i32 {
+    set_errno(crate::errno::ENOSYS);
+    -1
+}
+
+/// Ожидает сигнал с таймаутом
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn sigtimedwait(_set: *const u64, _info: *mut u8, _timeout: *const crate::time::TimeSpec) -> i32 {
+    set_errno(crate::errno::ENOSYS);
+    -1
+}
+
+/// Печатает сообщение о сигнале в stderr
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn psignal(sig: i32, s: *const u8) {
+    if !s.is_null() {
+        let len = crate::string::strlen(s);
+        let _ = crate::unistd::write(2, s, len);
+        let colon: [u8; 2] = [b':', b' '];
+        let _ = crate::unistd::write(2, colon.as_ptr(), 2);
+    }
+    let msg = crate::string::strsignal(sig);
+    let len = crate::string::strlen(msg);
+    let _ = crate::unistd::write(2, msg, len);
+    let nl: [u8; 1] = [b'\n'];
+    let _ = crate::unistd::write(2, nl.as_ptr(), 1);
+}
