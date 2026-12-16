@@ -12,6 +12,328 @@ pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;
 
+pub(crate) const PATH_BUF_MAX: usize = 256;
+const MAX_TRACKED_FDS: usize = 64;
+const MAX_SYMLINKS: usize = 32;
+const HOSTNAME_MAX: usize = 64;
+
+struct HostName {
+    len: usize,
+    bytes: [u8; HOSTNAME_MAX],
+}
+
+const fn default_hostname() -> HostName {
+    let mut bytes = [0u8; HOSTNAME_MAX];
+    let name = b"cubeos";
+    let mut i = 0;
+    while i < name.len() {
+        bytes[i] = name[i];
+        i += 1;
+    }
+    HostName { len: name.len(), bytes }
+}
+
+static mut HOSTNAME: HostName = default_hostname();
+
+#[derive(Copy, Clone)]
+struct FdPath {
+    used: bool,
+    len: usize,
+    path: [u8; PATH_BUF_MAX],
+}
+
+impl FdPath {
+    const fn new() -> Self {
+        Self { used: false, len: 0, path: [0; PATH_BUF_MAX] }
+    }
+}
+
+static mut FD_PATHS: [FdPath; MAX_TRACKED_FDS] = [FdPath::new(); MAX_TRACKED_FDS];
+
+#[derive(Copy, Clone)]
+struct SymlinkEntry {
+    used: bool,
+    link_len: usize,
+    target_len: usize,
+    link: [u8; PATH_BUF_MAX],
+    target: [u8; PATH_BUF_MAX],
+}
+
+impl SymlinkEntry {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            link_len: 0,
+            target_len: 0,
+            link: [0; PATH_BUF_MAX],
+            target: [0; PATH_BUF_MAX],
+        }
+    }
+}
+
+static mut SYMLINKS: [SymlinkEntry; MAX_SYMLINKS] = [SymlinkEntry::new(); MAX_SYMLINKS];
+
+/// Запоминает путь, связанный с открытым дескриптором (для ftruncate/fchdir).
+pub(crate) unsafe fn fd_record_path(fd: i32, path: &[u8]) {
+    if fd < 0 || fd as usize >= MAX_TRACKED_FDS || path.len() >= PATH_BUF_MAX {
+        return;
+    }
+    let slot = &mut FD_PATHS[fd as usize];
+    slot.path[..path.len()].copy_from_slice(path);
+    slot.len = path.len();
+    slot.used = true;
+}
+
+pub(crate) fn fd_clear_path(fd: i32) {
+    if fd >= 0 && (fd as usize) < MAX_TRACKED_FDS {
+        unsafe {
+            FD_PATHS[fd as usize].used = false;
+            FD_PATHS[fd as usize].len = 0;
+        }
+    }
+}
+
+pub(crate) fn fd_copy_path(oldfd: i32, newfd: i32) {
+    if oldfd < 0 || newfd < 0
+        || oldfd as usize >= MAX_TRACKED_FDS
+        || newfd as usize >= MAX_TRACKED_FDS
+    {
+        return;
+    }
+    unsafe {
+        FD_PATHS[newfd as usize] = FD_PATHS[oldfd as usize];
+    }
+}
+
+pub(crate) unsafe fn fd_get_path(fd: i32, out: &mut [u8; PATH_BUF_MAX]) -> Option<usize> {
+    if fd < 0 || fd as usize >= MAX_TRACKED_FDS {
+        return None;
+    }
+    let slot = &FD_PATHS[fd as usize];
+    if !slot.used || slot.len > PATH_BUF_MAX {
+        return None;
+    }
+    out[..slot.len].copy_from_slice(&slot.path[..slot.len]);
+    Some(slot.len)
+}
+
+unsafe fn find_symlink(path: &[u8]) -> Option<usize> {
+    for i in 0..MAX_SYMLINKS {
+        let e = &SYMLINKS[i];
+        if e.used && e.link_len == path.len() && &e.link[..e.link_len] == path {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Разрешает цепочку symlink-путей в in-process таблице.
+pub(crate) unsafe fn resolve_symlinks(
+    path: &[u8],
+    out: &mut [u8; PATH_BUF_MAX],
+) -> Result<usize, i32> {
+    if path.len() >= PATH_BUF_MAX {
+        return Err(crate::errno::ENAMETOOLONG);
+    }
+    out[..path.len()].copy_from_slice(path);
+    let mut len = path.len();
+    for _ in 0..8 {
+        let idx = match find_symlink(&out[..len]) {
+            Some(i) => i,
+            None => return Ok(len),
+        };
+        let tlen = SYMLINKS[idx].target_len;
+        let mut tmp = [0u8; PATH_BUF_MAX];
+        let target_slice = &SYMLINKS[idx].target[..tlen];
+        let absolute = target_slice.first() == Some(&b'/') || !out[..len].contains(&b'/');
+        let new_len;
+        if absolute {
+            if tlen >= PATH_BUF_MAX {
+                return Err(crate::errno::ENAMETOOLONG);
+            }
+            tmp[..tlen].copy_from_slice(target_slice);
+            new_len = tlen;
+        } else {
+            let sep = match out[..len].iter().rposition(|&b| b == b'/') {
+                Some(s) => s,
+                None => 0,
+            };
+            let prefix_len = sep + 1;
+            if prefix_len + tlen >= PATH_BUF_MAX {
+                return Err(crate::errno::ENAMETOOLONG);
+            }
+            tmp[..prefix_len].copy_from_slice(&out[..prefix_len]);
+            tmp[prefix_len..prefix_len + tlen].copy_from_slice(target_slice);
+            new_len = prefix_len + tlen;
+        }
+        out[..new_len].copy_from_slice(&tmp[..new_len]);
+        len = new_len;
+    }
+    Err(crate::errno::ELOOP)
+}
+
+/// Возвращает длину цели symlink по пути (если путь является symlink).
+pub(crate) unsafe fn symlink_target_len(path: &[u8]) -> Option<usize> {
+    find_symlink(path).map(|i| SYMLINKS[i].target_len)
+}
+
+/// Копирует цель symlink в буфер и возвращает её длину.
+pub(crate) unsafe fn symlink_copy_target(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let idx = find_symlink(path)?;
+    let len = SYMLINKS[idx].target_len.min(out.len());
+    out[..len].copy_from_slice(&SYMLINKS[idx].target[..len]);
+    Some(SYMLINKS[idx].target_len)
+}
+
+unsafe fn remove_symlink(path: &[u8]) -> bool {
+    if let Some(i) = find_symlink(path) {
+        SYMLINKS[i].used = false;
+        SYMLINKS[i].link_len = 0;
+        SYMLINKS[i].target_len = 0;
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn truncate_path_impl(path: &[u8], length: i64) -> i32 {
+    if length < 0 {
+        set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    let new_size = length as usize;
+    if new_size > 16 * 1024 * 1024 {
+        set_errno(crate::errno::ENOMEM);
+        return -1;
+    }
+    let mut st = cube_syscall::KernelStat::default();
+    if check_syscall(cube_syscall::stat(path, &mut st)) < 0 {
+        return -1;
+    }
+    let mode = st.st_mode & 0o170000;
+    if mode != 0o100000 {
+        set_errno(if mode == 0o040000 { crate::errno::EISDIR } else { crate::errno::EINVAL });
+        return -1;
+    }
+    let old_size = st.st_size as usize;
+    if old_size == new_size {
+        return 0;
+    }
+
+    let buf = crate::stdlib::malloc(if new_size == 0 { 1 } else { new_size }) as *mut u8;
+    if buf.is_null() {
+        set_errno(crate::errno::ENOMEM);
+        return -1;
+    }
+    crate::string::memset(buf, 0, new_size);
+
+    if old_size > 0 && new_size > 0 {
+        let fd = cube_syscall::open(path, crate::fcntl::O_RDONLY as usize);
+        if fd < 0 {
+            check_syscall(fd);
+            crate::stdlib::free(buf);
+            return -1;
+        }
+        let to_read = old_size.min(new_size);
+        let mut got = 0usize;
+        let mut failed = false;
+        while got < to_read {
+            let slice = core::slice::from_raw_parts_mut(buf.add(got), to_read - got);
+            let r = cube_syscall::read(fd as usize, slice);
+            if r < 0 {
+                check_syscall(r);
+                failed = true;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            got += r as usize;
+        }
+        let _ = cube_syscall::close(fd as usize);
+        if failed {
+            crate::stdlib::free(buf);
+            return -1;
+        }
+    }
+
+    let out = cube_syscall::open(
+        path,
+        (crate::fcntl::O_WRONLY | crate::fcntl::O_TRUNC) as usize,
+    );
+    if out < 0 {
+        check_syscall(out);
+        crate::stdlib::free(buf);
+        return -1;
+    }
+    let mut written = 0usize;
+    let mut failed = false;
+    while written < new_size {
+        let chunk = (new_size - written).min(4096);
+        let slice = core::slice::from_raw_parts(buf.add(written), chunk);
+        let w = cube_syscall::write(out as usize, slice);
+        if w <= 0 {
+            if w < 0 {
+                check_syscall(w);
+            } else {
+                set_errno(crate::errno::ENOSPC);
+            }
+            failed = true;
+            break;
+        }
+        written += w as usize;
+    }
+    let close_res = cube_syscall::close(out as usize);
+    crate::stdlib::free(buf);
+    if failed {
+        return -1;
+    }
+    if close_res < 0 {
+        check_syscall(close_res);
+        return -1;
+    }
+    0
+}
+
+/// Изменяет размер файла по пути
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn truncate(path: *const u8, length: i64) -> i32 {
+    if path.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    if length < 0 {
+        set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    let len = strlen(path);
+    let slice = core::slice::from_raw_parts(path, len);
+    truncate_path_impl(slice, length)
+}
+
+/// Изменяет размер открытого файла
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn ftruncate(fd: i32, length: i64) -> i32 {
+    if fd < 0 {
+        set_errno(crate::errno::EBADF);
+        return -1;
+    }
+    if length < 0 {
+        set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    let mut path = [0u8; PATH_BUF_MAX];
+    let plen = unsafe {
+        match fd_get_path(fd, &mut path) {
+            Some(n) => n,
+            None => {
+                set_errno(crate::errno::EBADF);
+                return -1;
+            }
+        }
+    };
+    unsafe { truncate_path_impl(&path[..plen], length) }
+}
 
 /// Читает до `count` байт из файлового дескриптора `fd`
 #[cfg_attr(target_os = "none", no_mangle)]
@@ -57,10 +379,18 @@ pub extern "C" fn close(fd: i32) -> i32 {
     }
 
     if crate::net::is_socket_fd(fd) {
-        return crate::net::socket_close(fd);
+        let ret = crate::net::socket_close(fd);
+        if ret == 0 {
+            fd_clear_path(fd);
+        }
+        return ret;
     }
 
-    check_syscall(cube_syscall::close(fd as usize)) as i32
+    let ret = check_syscall(cube_syscall::close(fd as usize)) as i32;
+    if ret == 0 {
+        fd_clear_path(fd);
+    }
+    ret
 }
 
 
@@ -126,7 +456,106 @@ pub unsafe extern "C" fn unlink(path: *const u8) -> i32 {
 
     let len = strlen(path);
     let slice = core::slice::from_raw_parts(path, len);
+    // Символическая ссылка может существовать только в таблице qlibc.
+    if remove_symlink(slice) {
+        return 0;
+    }
     check_syscall(cube_syscall::unlink(slice)) as i32
+}
+
+
+/// Создаёт символическую ссылку `linkpath` на `target`
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn symlink(target: *const u8, linkpath: *const u8) -> i32 {
+    if target.is_null() || linkpath.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let tlen = strlen(target);
+    let llen = strlen(linkpath);
+    if tlen == 0 {
+        set_errno(crate::errno::ENOENT);
+        return -1;
+    }
+    if tlen >= PATH_BUF_MAX || llen == 0 || llen >= PATH_BUF_MAX {
+        set_errno(crate::errno::ENAMETOOLONG);
+        return -1;
+    }
+
+    let link = core::slice::from_raw_parts(linkpath, llen);
+    if find_symlink(link).is_some() {
+        set_errno(crate::errno::EEXIST);
+        return -1;
+    }
+    // Не перезаписываем существующий файл или директорию (в целевой системе).
+    #[cfg(target_os = "none")]
+    {
+        let mut st = cube_syscall::KernelStat::default();
+        if cube_syscall::stat(link, &mut st) >= 0 {
+            set_errno(crate::errno::EEXIST);
+            return -1;
+        }
+    }
+
+    for i in 0..MAX_SYMLINKS {
+        if !SYMLINKS[i].used {
+            let e = &mut SYMLINKS[i];
+            e.used = true;
+            e.link_len = llen;
+            e.target_len = tlen;
+            e.link[..llen].copy_from_slice(link);
+            e.target[..tlen].copy_from_slice(core::slice::from_raw_parts(target, tlen));
+            return 0;
+        }
+    }
+    set_errno(crate::errno::ENOSPC);
+    -1
+}
+
+
+/// Читает цель символической ссылки без завершающего NUL
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> isize {
+    if path.is_null() || (buf.is_null() && bufsiz != 0) {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let plen = strlen(path);
+    let slice = core::slice::from_raw_parts(path, plen);
+    let mut tmp = [0u8; PATH_BUF_MAX];
+    let tlen = match symlink_copy_target(slice, &mut tmp) {
+        Some(n) => n,
+        None => {
+            set_errno(crate::errno::EINVAL);
+            return -1;
+        }
+    };
+    let n = tlen.min(bufsiz);
+    if n > 0 {
+        core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf, n);
+    }
+    n as isize
+}
+
+
+/// Меняет текущую директорию по открытому дескриптору
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn fchdir(fd: i32) -> i32 {
+    if fd < 0 {
+        set_errno(crate::errno::EBADF);
+        return -1;
+    }
+    let mut path = [0u8; PATH_BUF_MAX];
+    let plen = unsafe {
+        match fd_get_path(fd, &mut path) {
+            Some(n) => n,
+            None => {
+                set_errno(crate::errno::EBADF);
+                return -1;
+            }
+        }
+    };
+    check_syscall(cube_syscall::chdir(&path[..plen])) as i32
 }
 
 
@@ -188,7 +617,11 @@ pub extern "C" fn dup(oldfd: i32) -> i32 {
         return -1;
     }
 
-    check_syscall(cube_syscall::dup(oldfd as usize)) as i32
+    let ret = check_syscall(cube_syscall::dup(oldfd as usize)) as i32;
+    if ret >= 0 {
+        fd_copy_path(oldfd, ret);
+    }
+    ret
 }
 
 
@@ -200,7 +633,15 @@ pub extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32 {
         return -1;
     }
 
-    check_syscall(cube_syscall::dup2(oldfd as usize, newfd as usize)) as i32
+    let ret = check_syscall(cube_syscall::dup2(oldfd as usize, newfd as usize)) as i32;
+    if ret >= 0 {
+        if oldfd == newfd {
+            // dup2(fd, fd) не меняет дескриптор и его путь.
+        } else {
+            fd_copy_path(oldfd, ret);
+        }
+    }
+    ret
 }
 
 
@@ -291,21 +732,27 @@ pub unsafe extern "C" fn gethostname(name: *mut u8, len: usize) -> i32 {
         set_errno(EFAULT);
         return -1;
     }
-    let host = b"cubeos";
-    let mut i = 0;
-    while i < host.len() && i + 1 < len {
-        *name.add(i) = host[i];
-        i += 1;
-    }
-    *name.add(i) = 0;
+    let host = &HOSTNAME.bytes[..HOSTNAME.len];
+    let n = host.len().min(len - 1);
+    core::ptr::copy_nonoverlapping(host.as_ptr(), name, n);
+    *name.add(n) = 0;
     0
 }
 
-/// Задаёт сетевое имя узла (не поддерживается)
+/// Задаёт сетевое имя узла (хранится в libc)
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn sethostname(_name: *const u8, _len: usize) -> i32 {
-    set_errno(crate::errno::EPERM);
-    -1
+pub unsafe extern "C" fn sethostname(name: *const u8, len: usize) -> i32 {
+    if name.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    if len > HOSTNAME_MAX {
+        set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    HOSTNAME.bytes[..len].copy_from_slice(core::slice::from_raw_parts(name, len));
+    HOSTNAME.len = len;
+    0
 }
 
 /// Возвращает размер страницы
@@ -335,20 +782,6 @@ pub extern "C" fn fdatasync(_fd: i32) -> i32 {
 /// Сбрасывает все буферы файловой системы
 #[cfg_attr(target_os = "none", no_mangle)]
 pub extern "C" fn sync() {}
-
-/// Изменяет размер файла по пути (не поддерживается ядром)
-#[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn truncate(_path: *const u8, _length: i64) -> i32 {
-    set_errno(crate::errno::ENOSYS);
-    -1
-}
-
-/// Изменяет размер открытого файла (не поддерживается ядром)
-#[cfg_attr(target_os = "none", no_mangle)]
-pub extern "C" fn ftruncate(_fd: i32, _length: i64) -> i32 {
-    set_errno(crate::errno::ENOSYS);
-    -1
-}
 
 /// Читает с указанного смещения, не меняя текущую позицию
 #[cfg_attr(target_os = "none", no_mangle)]
@@ -422,7 +855,7 @@ pub unsafe extern "C" fn confstr(name: i32, buf: *mut u8, len: usize) -> usize {
     need
 }
 
-/// Приостанавливает процесс до получения сигнала (не поддерживается)
+/// Приостанавливает процесс; при прерывании сигналом возвращает EINTR
 #[cfg_attr(target_os = "none", no_mangle)]
 pub extern "C" fn pause() -> i32 {
     set_errno(crate::errno::EINTR);

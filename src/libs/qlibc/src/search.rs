@@ -1,7 +1,7 @@
 // Линейный и хеш-поиск (search.h).
 // Редактировал: CubeDev
 
-use crate::stdlib::{calloc, free, malloc};
+use crate::stdlib::{calloc, free};
 use crate::string::{memcpy, strcmp, strlen};
 
 /// Линейный поиск с добавлением элемента при отсутствии
@@ -183,10 +183,4 @@ pub unsafe extern "C" fn remque(elem: *mut QElem) {
 pub struct Entry {
     pub key: *mut u8,
     pub data: *mut u8,
-}
-
-// Неиспользуемые импорты-заглушки, чтобы модуль оставался самодостаточным.
-#[allow(dead_code)]
-fn _unused(_: *mut u8) {
-    let _ = malloc;
 }

@@ -1,11 +1,27 @@
 // Планировщик (sched.h). CubeOS использует собственный кооперативный планировщик.
 // Редактировал: CubeDev
 
-use crate::errno::{set_errno, EINVAL, ENOSYS};
+use crate::errno::{set_errno, EFAULT, EINVAL};
 
 #[repr(C)]
 pub struct SchedParam {
     pub sched_priority: i32,
+}
+
+// Текущая политика и приоритет планирования (хранятся в libc).
+static mut CURRENT_POLICY: i32 = 0;
+static mut CURRENT_PRIORITY: i32 = 0;
+
+fn policy_valid(policy: i32) -> bool {
+    matches!(policy, 0 | 1 | 2)
+}
+
+fn priority_valid(policy: i32, priority: i32) -> bool {
+    match policy {
+        0 => priority == 0,
+        1 | 2 => (1..=99).contains(&priority),
+        _ => false,
+    }
 }
 
 /// Уступает процессор другим задачам
@@ -42,32 +58,72 @@ pub extern "C" fn sched_get_priority_min(policy: i32) -> i32 {
 }
 
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn sched_getparam(_pid: i32, param: *mut SchedParam) -> i32 {
-    if param.is_null() {
+pub unsafe extern "C" fn sched_getparam(pid: i32, param: *mut SchedParam) -> i32 {
+    if pid < 0 {
         set_errno(EINVAL);
         return -1;
     }
-    (*param).sched_priority = 0;
+    if param.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    (*param).sched_priority = CURRENT_PRIORITY;
     0
 }
 
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn sched_setparam(_pid: i32, _param: *const SchedParam) -> i32 {
-    set_errno(ENOSYS);
-    -1
+pub unsafe extern "C" fn sched_setparam(pid: i32, param: *const SchedParam) -> i32 {
+    if pid < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if param.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let policy = CURRENT_POLICY;
+    let priority = (*param).sched_priority;
+    if !priority_valid(policy, priority) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    CURRENT_PRIORITY = priority;
+    0
 }
 
 #[cfg_attr(target_os = "none", no_mangle)]
-pub extern "C" fn sched_getscheduler(_pid: i32) -> i32 {
-    0
+pub unsafe extern "C" fn sched_getscheduler(pid: i32) -> i32 {
+    if pid < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    CURRENT_POLICY
 }
 
 #[cfg_attr(target_os = "none", no_mangle)]
 pub unsafe extern "C" fn sched_setscheduler(
-    _pid: i32,
-    _policy: i32,
-    _param: *const SchedParam,
+    pid: i32,
+    policy: i32,
+    param: *const SchedParam,
 ) -> i32 {
-    set_errno(ENOSYS);
-    -1
+    if pid < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if !policy_valid(policy) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if param.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let priority = (*param).sched_priority;
+    if !priority_valid(policy, priority) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    CURRENT_POLICY = policy;
+    CURRENT_PRIORITY = priority;
+    0
 }

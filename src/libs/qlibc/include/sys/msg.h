@@ -5,6 +5,9 @@
 
 #include <sys/ipc.h>
 
+#define MSG_NOERROR 010000
+#define MSG_EXCEPT  020000
+
 struct msqid_ds {
     struct ipc_perm msg_perm;
     unsigned long msg_qnum;

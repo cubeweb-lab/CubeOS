@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <signal.h>
+#include <fcntl.h>
 
 typedef int mqd_t;
 

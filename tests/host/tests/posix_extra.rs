@@ -1,13 +1,18 @@
 // Хост-тесты дополнительных POSIX-функций qlibc (строки, числа, время, wchar).
 // Редактировал: CubeDev
 
-use qlibc::errno::{get_errno, set_errno, ERANGE};
+use qlibc::errno::{get_errno, set_errno, EAGAIN, EBADF, EEXIST, EINVAL, ENOENT, EOVERFLOW, ERANGE};
 use qlibc::locale::{localeconv, setlocale};
 use qlibc::search::{insque, lfind, lsearch, remque, QElem};
 use qlibc::stdlib::{strtod, strtoul};
 use qlibc::string::{strerror_r, strncat, strtok_r};
 use qlibc::strings::{ffs, index, rindex, strcasecmp, strncasecmp};
 use qlibc::time::{gmtime_r, mktime, strftime, timegm, Tm};
+use qlibc::fcntl::{lstat, posix_fallocate, Stat};
+use qlibc::sched::{sched_getparam, sched_getscheduler, sched_setparam, sched_setscheduler, SchedParam};
+use qlibc::semaphore::{sem_close, sem_getvalue, sem_open, sem_post, sem_trywait, sem_unlink};
+use qlibc::signal::{sigtimedwait, sigwait};
+use qlibc::unistd::{fchdir, ftruncate, gethostname, readlink, sethostname, symlink, truncate, unlink};
 use qlibc::wchar::{mbstowcs, wcstombs};
 use qlibc::wctype::{iswctype, iswalpha, towupper, wctype};
 
@@ -194,5 +199,142 @@ fn test_search_helpers() {
         remque(&mut b);
         assert!(a.q_forw.is_null());
         assert!(b.q_back.is_null());
+    }
+}
+
+#[test]
+fn test_named_semaphores() {
+    let name = cstr(b"/qlibc_host_sem");
+    unsafe {
+        set_errno(0);
+        let sem = sem_open(name.as_ptr(), 0o100);
+        assert!(!sem.is_null());
+        let mut value = 0i32;
+        assert_eq!(sem_getvalue(sem, &mut value), 0);
+        assert_eq!(value, 1);
+        assert_eq!(sem_post(sem), 0);
+        assert_eq!(sem_getvalue(sem, &mut value), 0);
+        assert_eq!(value, 2);
+        assert_eq!(sem_trywait(sem), 0);
+        assert_eq!(sem_getvalue(sem, &mut value), 0);
+        assert_eq!(value, 1);
+
+        // Повторный эксклюзивный sem_open должен вернуть EEXIST.
+        set_errno(0);
+        assert!(sem_open(name.as_ptr(), 0o300).is_null());
+        assert_eq!(get_errno(), EEXIST);
+
+        assert_eq!(sem_unlink(name.as_ptr()), 0);
+        assert_eq!(sem_close(sem), 0);
+        set_errno(0);
+        assert!(sem_open(name.as_ptr(), 0).is_null());
+        assert_eq!(get_errno(), ENOENT);
+    }
+}
+
+#[test]
+fn test_scheduler_state() {
+    unsafe {
+        let mut param = SchedParam { sched_priority: 10 };
+        assert_eq!(sched_setscheduler(0, 1, &param), 0);
+        assert_eq!(sched_getscheduler(0), 1);
+        let mut got = SchedParam { sched_priority: 0 };
+        assert_eq!(sched_getparam(0, &mut got), 0);
+        assert_eq!(got.sched_priority, 10);
+        param.sched_priority = 20;
+        assert_eq!(sched_setparam(0, &param), 0);
+        assert_eq!(sched_getparam(0, &mut got), 0);
+        assert_eq!(got.sched_priority, 20);
+
+        // Возвращаем политику по умолчанию, чтобы не влиять на другие тесты.
+        let reset = SchedParam { sched_priority: 0 };
+        assert_eq!(sched_setscheduler(0, 0, &reset), 0);
+        assert_eq!(sched_getscheduler(0), 0);
+    }
+}
+
+#[test]
+fn test_hostname_roundtrip() {
+    let mut buf = [0u8; 64];
+    unsafe {
+        assert_eq!(gethostname(buf.as_mut_ptr(), buf.len()), 0);
+        assert_eq!(as_cstr(buf.as_ptr()), b"cubeos".to_vec());
+        let host = cstr(b"unit-host");
+        assert_eq!(sethostname(host.as_ptr(), host.len() - 1), 0);
+        assert_eq!(gethostname(buf.as_mut_ptr(), buf.len()), 0);
+        assert_eq!(as_cstr(buf.as_ptr()), b"unit-host".to_vec());
+        let reset = cstr(b"cubeos");
+        assert_eq!(sethostname(reset.as_ptr(), reset.len() - 1), 0);
+        set_errno(0);
+        assert_eq!(sethostname(reset.as_ptr(), 65), -1);
+        assert_eq!(get_errno(), EINVAL);
+    }
+}
+
+#[test]
+fn test_symlink_table() {
+    let target = cstr(b"target/file");
+    let link = cstr(b"/tmp/qlibc_host_symlink");
+    unsafe {
+        assert_eq!(symlink(target.as_ptr(), link.as_ptr()), 0);
+        let mut st = Stat::default();
+        assert_eq!(lstat(link.as_ptr(), &mut st), 0);
+        assert_eq!(st.st_mode & 0o170000, 0o120000);
+        assert_eq!(st.st_size, 11);
+
+        let mut out = [0u8; 32];
+        let n = readlink(link.as_ptr(), out.as_mut_ptr(), out.len());
+        assert_eq!(n, 11);
+        assert_eq!(&out[..11], b"target/file");
+
+        assert_eq!(unlink(link.as_ptr()), 0);
+        assert_eq!(readlink(link.as_ptr(), out.as_mut_ptr(), out.len()), -1);
+        assert_eq!(get_errno(), EINVAL);
+    }
+}
+
+#[test]
+fn test_truncate_and_fallocate_validation() {
+    let path = cstr(b"/tmp/qlibc_nonexistent");
+    unsafe {
+        set_errno(0);
+        assert_eq!(truncate(path.as_ptr(), -1), -1);
+        assert_eq!(get_errno(), EINVAL);
+        set_errno(0);
+        assert_eq!(ftruncate(-1, 0), -1);
+        assert_eq!(get_errno(), EBADF);
+        assert_eq!(fchdir(-1), -1);
+        assert_eq!(get_errno(), EBADF);
+
+        assert_eq!(posix_fallocate(-1, 0, 1), EBADF);
+        assert_eq!(posix_fallocate(0, -1, 1), EINVAL);
+        assert_eq!(posix_fallocate(0, 0, -1), EINVAL);
+        assert_eq!(posix_fallocate(0, i64::MAX, 1), EOVERFLOW);
+    }
+}
+
+#[test]
+fn test_signal_wait_validation() {
+    unsafe {
+        let empty: u64 = 0;
+        let mut got = 0i32;
+        set_errno(0);
+        assert_eq!(sigwait(&empty, &mut got), -1);
+        assert_eq!(get_errno(), EINVAL);
+
+        set_errno(0);
+        assert_eq!(sigwait(core::ptr::null(), &mut got), -1);
+        assert_eq!(get_errno(), qlibc::errno::EFAULT);
+
+        let set: u64 = 1 << qlibc::signal::SIGUSR1;
+        let timeout = qlibc::time::TimeSpec { tv_sec: 0, tv_nsec: 0 };
+        set_errno(0);
+        assert_eq!(sigtimedwait(&set, core::ptr::null_mut(), &timeout), -1);
+        assert_eq!(get_errno(), EAGAIN);
+
+        let bad = qlibc::time::TimeSpec { tv_sec: 0, tv_nsec: 1_000_000_000 };
+        set_errno(0);
+        assert_eq!(sigtimedwait(&set, core::ptr::null_mut(), &bad), -1);
+        assert_eq!(get_errno(), EINVAL);
     }
 }

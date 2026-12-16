@@ -6,12 +6,27 @@
 #include <sys/types.h>
 #include <signal.h>
 
+#define POSIX_SPAWN_MAX_ACTIONS 16
+
+typedef struct {
+    int type;              /* 0 = close, 1 = dup2, 2 = open */
+    int fd;
+    int newfd;
+    char path[256];
+    int oflag;
+    mode_t mode;
+} posix_spawn_file_action_t;
+
 typedef struct {
     int __flags;
+    sigset_t __sigmask;
+    sigset_t __sigdefault;
+    pid_t __pgroup;
 } posix_spawnattr_t;
 
 typedef struct {
-    int __dummy;
+    int __count;
+    posix_spawn_file_action_t __actions[POSIX_SPAWN_MAX_ACTIONS];
 } posix_spawn_file_actions_t;
 
 #define POSIX_SPAWN_RESETIDS 0x01

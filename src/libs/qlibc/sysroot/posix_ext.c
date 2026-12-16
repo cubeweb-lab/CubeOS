@@ -312,16 +312,6 @@ char *strpbrk(const char *s, const char *accept) {
     return NULL;
 }
 
-char *strtok_r(char *str, const char *delim, char **saveptr) {
-    char *s = str ? str : *saveptr;
-    if (!s) return NULL;
-    s += strspn(s, delim);
-    if (!*s) { *saveptr = NULL; return NULL; }
-    char *end = s + strcspn(s, delim);
-    if (*end) { *end = '\0'; *saveptr = end + 1; } else { *saveptr = NULL; }
-    return s;
-}
-
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
     char *arr = (char *)base;
     char tmp[256];
@@ -466,11 +456,44 @@ char *mkdtemp(char *tmpl) {
     return NULL;
 }
 
-/* system() требует передачи argv оболочке; ядро CubeOS пока принимает только путь. */
+/* Ядро запускает программу по пути; аргументы командной строки пока не передаются. */
+static int _cube_command_word(const char *command, char *out, size_t cap) {
+    if (!command || !out || cap == 0) { errno = EINVAL; return -1; }
+    while (*command == ' ' || *command == '\t') command++;
+    size_t n = 0;
+    int quote = 0;
+    while (*command) {
+        char c = *command;
+        if (!quote && (c == ' ' || c == '\t')) break;
+        if (c == '\'' || c == '"') { quote = !quote; command++; continue; }
+        if (n + 1 >= cap) { errno = ENAMETOOLONG; return -1; }
+        out[n++] = c;
+        command++;
+    }
+    out[n] = '\0';
+    if (n == 0) { errno = ENOENT; return -1; }
+    return 0;
+}
+
+static pid_t _cube_spawn_command(const char *command) {
+    char path[256];
+    if (_cube_command_word(command, path, sizeof(path)) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execv(path, NULL);
+        _exit(127);
+    }
+    return pid;
+}
+
 int system(const char *command) {
     if (!command) return 1;
-    errno = ENOSYS;
-    return -1;
+    pid_t pid = _cube_spawn_command(command);
+    if (pid < 0) return -1;
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return status;
 }
 
 int getsubopt(char **optionp, char *const *tokens, char **valuep) {
@@ -870,7 +893,13 @@ int gettimeofday(struct timeval *tv, struct timezone *tz) {
 }
 
 int settimeofday(const struct timeval *tv, const struct timezone *tz) {
-    (void)tv; (void)tz; errno = EPERM; return -1;
+    (void)tz;
+    if (!tv) { errno = EFAULT; return -1; }
+    if (tv->tv_usec < 0 || tv->tv_usec >= 1000000) { errno = EINVAL; return -1; }
+    struct timespec ts;
+    ts.tv_sec = tv->tv_sec;
+    ts.tv_nsec = (long)tv->tv_usec * 1000L;
+    return clock_settime(CLOCK_REALTIME, &ts);
 }
 
 clock_t times(struct tms *buf) {
@@ -1012,7 +1041,57 @@ int ttyname_r(int fd, char *buf, size_t buflen) {
     strcpy(buf, "/dev/tty0");
     return 0;
 }
-int ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; errno = ENOSYS; return -1; }
+int ioctl(int fd, unsigned long req, ...) {
+    if (fd < 0) { errno = EBADF; return -1; }
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    switch (req) {
+    case 0x5401: /* TCGETS */
+        return tcgetattr(fd, (struct termios *)arg);
+    case 0x5402: /* TCSETS */
+    case 0x5403: /* TCSETSW */
+    case 0x5404: /* TCSETSF */
+        return tcsetattr(fd, TCSANOW, (const struct termios *)arg);
+    case 0x540B: /* TCFLSH */
+        return tcflush(fd, arg ? (int)(long)arg : TCIOFLUSH);
+    case 0x5413: /* TIOCGWINSZ */
+        if (!arg) { errno = EFAULT; return -1; }
+        ((struct winsize *)arg)->ws_row = 25;
+        ((struct winsize *)arg)->ws_col = 80;
+        ((struct winsize *)arg)->ws_xpixel = 0;
+        ((struct winsize *)arg)->ws_ypixel = 0;
+        return 0;
+    case 0x5414: /* TIOCSWINSZ */
+        return 0;
+    case 0x541B: /* FIONREAD */
+        if (!arg) { errno = EFAULT; return -1; }
+        *(int *)arg = 0;
+        return 0;
+    case 0x5421: /* FIONBIO */
+        if (!arg) { errno = EFAULT; return -1; }
+        {
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl < 0) return -1;
+            if (*(int *)arg) fl |= O_NONBLOCK;
+            else fl &= ~O_NONBLOCK;
+            return fcntl(fd, F_SETFL, fl);
+        }
+    case 0x5409: /* TIOCGPGRP */
+        if (!arg) { errno = EFAULT; return -1; }
+        *(pid_t *)arg = getpgrp();
+        return 0;
+    case 0x540A: /* TIOCSPGRP */
+        return 0;
+    case 0x540E: /* TIOCNOTTY */
+        return 0;
+    default:
+        errno = ENOTTY;
+        return -1;
+    }
+}
 
 long sysconf(int name) {
     if (name == _SC_CLK_TCK) return 100;
@@ -1024,14 +1103,27 @@ static uint32_t _umask_val = 0022;
 uint32_t umask(uint32_t mask) { uint32_t old = _umask_val; _umask_val = mask & 0777; return old; }
 int chmod(const char *p, uint32_t m) { (void)p; (void)m; return 0; }
 int chown(const char *p, unsigned int o, unsigned int g) { (void)p; (void)o; (void)g; return 0; }
-int mknod(const char *p, uint32_t m, uint64_t d) { (void)p; (void)m; (void)d; errno = ENOSYS; return -1; }
-int link(const char *o, const char *n) { (void)o; (void)n; errno = ENOSYS; return -1; }
-int symlink(const char *t, const char *l) { (void)t; (void)l; errno = ENOSYS; return -1; }
-long readlink(const char *p, char *b, size_t s) { (void)p; (void)b; (void)s; errno = EINVAL; return -1; }
+int mknod(const char *p, uint32_t m, uint64_t d) {
+    (void)d;
+    if (!p) { errno = EFAULT; return -1; }
+    if (S_ISDIR(m)) return mkdir(p, m & 07777);
+    int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, m & 07777);
+    if (fd < 0) return -1;
+    return close(fd);
+}
+int mkfifo(const char *p, uint32_t m) {
+    return mknod(p, S_IFIFO | (m & 07777), 0);
+}
+int link(const char *o, const char *n) {
+    if (!o || !n) { errno = EFAULT; return -1; }
+    struct stat st;
+    if (lstat(o, &st) != 0) return -1;
+    /* Жёсткие ссылки в ФС ядра не поддерживаются; используем символическую. */
+    return symlink(o, n);
+}
 int utimes(const char *f, const struct timeval t[2]) { (void)f; (void)t; return 0; }
 int rmdir(const char *p) { return unlink(p); }
 int access(const char *p, int m) { (void)m; struct stat st; return stat(p, &st); }
-int fchdir(int fd) { (void)fd; errno = ENOSYS; return -1; }
 int chroot(const char *p) { (void)p; errno = EPERM; return -1; }
 unsigned int getuid(void) { return 0; }
 unsigned int geteuid(void) { return 0; }
@@ -1191,13 +1283,71 @@ char *tmpnam(char *s) {
     return buf;
 }
 
-/* popen/pclose требуют передачи команды оболочке через argv — пока не поддерживается. */
+/* popen/pclose: канал + дочерний процесс, запускающий команду по пути. */
+#define POPEN_SLOTS 16
+static FILE *_popen_file[POPEN_SLOTS];
+static pid_t _popen_pid[POPEN_SLOTS];
+
 FILE *popen(const char *command, const char *type) {
-    (void)command; (void)type;
-    errno = ENOSYS;
-    return NULL;
+    if (!command || !type || (type[0] != 'r' && type[0] != 'w')) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int slot = -1;
+    for (int i = 0; i < POPEN_SLOTS; i++) {
+        if (!_popen_file[i]) { slot = i; break; }
+    }
+    if (slot < 0) { errno = EMFILE; return NULL; }
+
+    int fds[2];
+    if (pipe(fds) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]); close(fds[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        if (type[0] == 'r') {
+            dup2(fds[1], 1);
+        } else {
+            dup2(fds[0], 0);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        char path[256];
+        if (_cube_command_word(command, path, sizeof(path)) == 0) {
+            execv(path, NULL);
+        }
+        _exit(127);
+    }
+    int fd = (type[0] == 'r') ? fds[0] : fds[1];
+    close((type[0] == 'r') ? fds[1] : fds[0]);
+    FILE *f = fdopen(fd, type);
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+    _popen_file[slot] = f;
+    _popen_pid[slot] = pid;
+    return f;
 }
-int pclose(FILE *stream) { (void)stream; errno = ENOSYS; return -1; }
+
+int pclose(FILE *stream) {
+    if (!stream) { errno = EINVAL; return -1; }
+    for (int i = 0; i < POPEN_SLOTS; i++) {
+        if (_popen_file[i] == stream) {
+            pid_t pid = _popen_pid[i];
+            _popen_file[i] = NULL;
+            _popen_pid[i] = 0;
+            fclose(stream);
+            int status = 0;
+            if (waitpid(pid, &status, 0) < 0) return -1;
+            return status;
+        }
+    }
+    errno = ECHILD;
+    return -1;
+}
 
 void flockfile(FILE *stream) { (void)stream; }
 int ftrylockfile(FILE *stream) { (void)stream; return 0; }
@@ -1643,122 +1793,73 @@ int ftw(const char *dirpath, int (*fn)(const char *, const struct stat *, int), 
 }
 
 /* === Дополнительные файловые операции === */
-ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    if (cur < 0) return -1;
-    if (lseek(fd, offset, SEEK_SET) < 0) return -1;
-    ssize_t n = read(fd, buf, count);
-    lseek(fd, cur, SEEK_SET);
-    return n;
-}
-
-ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    if (cur < 0) return -1;
-    if (lseek(fd, offset, SEEK_SET) < 0) return -1;
-    ssize_t n = write(fd, buf, count);
-    lseek(fd, cur, SEEK_SET);
-    return n;
-}
-
-ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
-    ssize_t total = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        ssize_t n = read(fd, iov[i].iov_base, iov[i].iov_len);
-        if (n < 0) return total > 0 ? total : -1;
-        total += n;
-        if ((size_t)n < iov[i].iov_len) break;
-    }
-    return total;
-}
-
-ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
-    ssize_t total = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        ssize_t n = write(fd, iov[i].iov_base, iov[i].iov_len);
-        if (n < 0) return total > 0 ? total : -1;
-        total += n;
-    }
-    return total;
-}
-
-ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset) {
-    ssize_t total = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        ssize_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
-        if (n < 0) return total > 0 ? total : -1;
-        total += n;
-        if ((size_t)n < iov[i].iov_len) break;
-    }
-    return total;
-}
-
-ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset) {
-    ssize_t total = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        ssize_t n = pwrite(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
-        if (n < 0) return total > 0 ? total : -1;
-        total += n;
-    }
-    return total;
-}
-
-int truncate(const char *path, off_t length) { (void)path; (void)length; errno = ENOSYS; return -1; }
-int ftruncate(int fd, off_t length) { (void)fd; (void)length; errno = ENOSYS; return -1; }
-int fsync(int fd) { (void)fd; return 0; }
-int fdatasync(int fd) { (void)fd; return 0; }
-void sync(void) { }
-
 char *ttyname(int fd) {
     static char buf[32];
     if (ttyname_r(fd, buf, sizeof(buf)) != 0) return NULL;
     return buf;
 }
 
-char *getlogin(void) {
-    static char name[] = "root";
-    return name;
+/* === dlfcn: статический главный образ и таблица экспортируемых символов === */
+static char _dl_error[128];
+static int _dl_error_set;
+
+static void *_dl_lookup(const char *symbol) {
+    if (!symbol) return NULL;
+    if (strcmp(symbol, "malloc") == 0) return (void *)malloc;
+    if (strcmp(symbol, "free") == 0) return (void *)free;
+    if (strcmp(symbol, "realloc") == 0) return (void *)realloc;
+    if (strcmp(symbol, "memcpy") == 0) return (void *)memcpy;
+    if (strcmp(symbol, "memmove") == 0) return (void *)memmove;
+    if (strcmp(symbol, "memset") == 0) return (void *)memset;
+    if (strcmp(symbol, "strlen") == 0) return (void *)strlen;
+    if (strcmp(symbol, "strcmp") == 0) return (void *)strcmp;
+    if (strcmp(symbol, "snprintf") == 0) return (void *)snprintf;
+    if (strcmp(symbol, "printf") == 0) return (void *)printf;
+    if (strcmp(symbol, "fopen") == 0) return (void *)fopen;
+    if (strcmp(symbol, "fclose") == 0) return (void *)fclose;
+    if (strcmp(symbol, "open") == 0) return (void *)open;
+    if (strcmp(symbol, "close") == 0) return (void *)close;
+    if (strcmp(symbol, "read") == 0) return (void *)read;
+    if (strcmp(symbol, "write") == 0) return (void *)write;
+    return NULL;
 }
 
-int getlogin_r(char *buf, size_t bufsize) {
-    if (!buf || bufsize < 5) return ERANGE;
-    strcpy(buf, "root");
+void *dlopen(const char *filename, int flags) {
+    (void)flags;
+    if (filename && access(filename, F_OK) != 0) {
+        snprintf(_dl_error, sizeof(_dl_error), "%s: %s", filename, strerror(errno));
+        _dl_error_set = 1;
+        return NULL;
+    }
+    _dl_error_set = 0;
+    return (void *)1; /* главный статический образ */
+}
+
+int dlclose(void *handle) {
+    if (handle != (void *)1) {
+        snprintf(_dl_error, sizeof(_dl_error), "invalid handle");
+        _dl_error_set = 1;
+        return -1;
+    }
     return 0;
 }
 
-long pathconf(const char *path, int name) {
-    (void)path; (void)name;
-    return 255;
-}
-
-long fpathconf(int fd, int name) {
-    (void)fd; (void)name;
-    return 255;
-}
-
-size_t confstr(int name, char *buf, size_t len) {
-    (void)name;
-    const char *s = "/bin:/usr/bin";
-    size_t need = strlen(s) + 1;
-    if (buf && len > 0) {
-        size_t n = need < len ? need : len;
-        memcpy(buf, s, n - 1);
-        buf[n - 1] = '\0';
+void *dlsym(void *handle, const char *symbol) {
+    void *addr = (handle == (void *)1) ? _dl_lookup(symbol) : NULL;
+    if (!addr) {
+        snprintf(_dl_error, sizeof(_dl_error), "%s: symbol not found", symbol ? symbol : "(null)");
+        _dl_error_set = 1;
+    } else {
+        _dl_error_set = 0;
     }
-    return need;
+    return addr;
 }
 
-/* === dlfcn: динамического загрузчика в CubeOS нет === */
-static char _dl_error[] = "dynamic loading not supported";
-void *dlopen(const char *filename, int flags) {
-    (void)flags;
-    if (!filename) return (void *)1; /* главный образ */
-    errno = ENOSYS;
-    return NULL;
+char *dlerror(void) {
+    if (!_dl_error_set) return NULL;
+    _dl_error_set = 0;
+    return _dl_error;
 }
-int dlclose(void *handle) { (void)handle; return 0; }
-void *dlsym(void *handle, const char *symbol) { (void)handle; (void)symbol; return NULL; }
-char *dlerror(void) { return _dl_error; }
 
 /* === iconv: UTF-8 <-> ISO-8859-1 и сквозной режим === */
 enum { ICONV_PASS = 1, ICONV_UTF8_TO_LATIN1 = 2, ICONV_LATIN1_TO_UTF8 = 3 };
@@ -1893,65 +1994,727 @@ char *catgets(nl_catd catalog, int set_number, int message_number, const char *m
 }
 int catclose(nl_catd catalog) { (void)catalog; return 0; }
 
-/* === SysV IPC: в ядре CubeOS нет разделяемой памяти/очередей === */
+/* === SysV IPC и POSIX mqueue: таблицы в адресном пространстве процесса === */
+#define IPC_SLOTS       16
+#define IPC_MAX_SEMS    32
+#define IPC_MSG_MAX     8192
+#define IPC_QBYTES      16384
+#define MQ_MSG_MAX      64
+#define MQ_MSG_LIMIT    4096
+
 key_t ftok(const char *pathname, int proj_id) {
     struct stat st;
     if (!pathname || stat(pathname, &st) != 0) return -1;
     return (key_t)(((st.st_ino & 0xFFFF) | ((proj_id & 0xFF) << 16)) & 0x7FFFFFFF);
 }
-int shmget(key_t key, size_t size, int shmflg) { (void)key; (void)size; (void)shmflg; errno = ENOSYS; return -1; }
-void *shmat(int shmid, const void *shmaddr, int shmflg) { (void)shmid; (void)shmaddr; (void)shmflg; errno = ENOSYS; return (void *)-1; }
-int shmdt(const void *shmaddr) { (void)shmaddr; errno = ENOSYS; return -1; }
-int shmctl(int shmid, int cmd, struct shmid_ds *buf) { (void)shmid; (void)cmd; (void)buf; errno = ENOSYS; return -1; }
-int semget(key_t key, int nsems, int semflg) { (void)key; (void)nsems; (void)semflg; errno = ENOSYS; return -1; }
-int semop(int semid, struct sembuf *sops, size_t nsops) { (void)semid; (void)sops; (void)nsops; errno = ENOSYS; return -1; }
-int semctl(int semid, int semnum, int cmd, ...) { (void)semid; (void)semnum; (void)cmd; errno = ENOSYS; return -1; }
-int msgget(key_t key, int msgflg) { (void)key; (void)msgflg; errno = ENOSYS; return -1; }
-int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) { (void)msqid; (void)msgp; (void)msgsz; (void)msgflg; errno = ENOSYS; return -1; }
-ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) { (void)msqid; (void)msgp; (void)msgsz; (void)msgtyp; (void)msgflg; errno = ENOSYS; return -1; }
-int msgctl(int msqid, int cmd, struct msqid_ds *buf) { (void)msqid; (void)cmd; (void)buf; errno = ENOSYS; return -1; }
 
-/* === POSIX message queues (ENOSYS) === */
-mqd_t mq_open(const char *name, int oflag, ...) { (void)name; (void)oflag; errno = ENOSYS; return -1; }
-int mq_close(mqd_t mqdes) { (void)mqdes; errno = ENOSYS; return -1; }
-int mq_unlink(const char *name) { (void)name; errno = ENOSYS; return -1; }
-int mq_send(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned int msg_prio) { (void)mqdes; (void)msg_ptr; (void)msg_len; (void)msg_prio; errno = ENOSYS; return -1; }
-ssize_t mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned int *msg_prio) { (void)mqdes; (void)msg_ptr; (void)msg_len; (void)msg_prio; errno = ENOSYS; return -1; }
-int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned int msg_prio, const struct timespec *abs_timeout) { (void)mqdes; (void)msg_ptr; (void)msg_len; (void)msg_prio; (void)abs_timeout; errno = ENOSYS; return -1; }
-ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned int *msg_prio, const struct timespec *abs_timeout) { (void)mqdes; (void)msg_ptr; (void)msg_len; (void)msg_prio; (void)abs_timeout; errno = ENOSYS; return -1; }
-int mq_notify(mqd_t mqdes, const struct sigevent *notification) { (void)mqdes; (void)notification; errno = ENOSYS; return -1; }
-int mq_getattr(mqd_t mqdes, struct mq_attr *mqstat) { (void)mqdes; (void)mqstat; errno = ENOSYS; return -1; }
-int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat, struct mq_attr *omqstat) { (void)mqdes; (void)mqstat; (void)omqstat; errno = ENOSYS; return -1; }
+static int _ipc_next_id = 1;
 
-/* === posix_spawn: fork + execve (argv ядру пока не передаётся) === */
+struct _cube_shm {
+    int used;
+    key_t key;
+    int id;
+    size_t size;
+    int nattch;
+    unsigned char *mem;
+};
+static struct _cube_shm _shm_tab[IPC_SLOTS];
+
+static struct _cube_shm *_shm_find_id(int id) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_shm_tab[i].used && _shm_tab[i].id == id) return &_shm_tab[i];
+    return NULL;
+}
+static struct _cube_shm *_shm_find_key(key_t key) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_shm_tab[i].used && _shm_tab[i].key == key) return &_shm_tab[i];
+    return NULL;
+}
+
+int shmget(key_t key, size_t size, int shmflg) {
+    struct _cube_shm *seg = (key == IPC_PRIVATE) ? NULL : _shm_find_key(key);
+    if (seg) {
+        if ((shmflg & IPC_CREAT) && (shmflg & IPC_EXCL)) { errno = EEXIST; return -1; }
+        return seg->id;
+    }
+    if (key != IPC_PRIVATE && !(shmflg & IPC_CREAT)) { errno = ENOENT; return -1; }
+    for (int i = 0; i < IPC_SLOTS; i++) {
+        if (!_shm_tab[i].used) {
+            size_t alloc = size ? size : 1;
+            unsigned char *mem = (unsigned char *)calloc(1, alloc);
+            if (!mem) { errno = ENOMEM; return -1; }
+            _shm_tab[i].used = 1;
+            _shm_tab[i].key = key;
+            _shm_tab[i].id = _ipc_next_id++;
+            _shm_tab[i].size = size;
+            _shm_tab[i].nattch = 0;
+            _shm_tab[i].mem = mem;
+            return _shm_tab[i].id;
+        }
+    }
+    errno = ENOSPC;
+    return -1;
+}
+
+void *shmat(int shmid, const void *shmaddr, int shmflg) {
+    (void)shmaddr; (void)shmflg;
+    struct _cube_shm *seg = _shm_find_id(shmid);
+    if (!seg) { errno = EINVAL; return (void *)-1; }
+    seg->nattch++;
+    return seg->mem;
+}
+
+int shmdt(const void *shmaddr) {
+    if (!shmaddr) { errno = EINVAL; return -1; }
+    for (int i = 0; i < IPC_SLOTS; i++) {
+        if (_shm_tab[i].used && _shm_tab[i].mem == (const unsigned char *)shmaddr) {
+            if (_shm_tab[i].nattch > 0) _shm_tab[i].nattch--;
+            return 0;
+        }
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
+    struct _cube_shm *seg = _shm_find_id(shmid);
+    if (!seg) { errno = EINVAL; return -1; }
+    switch (cmd) {
+    case IPC_STAT:
+        if (!buf) { errno = EFAULT; return -1; }
+        memset(buf, 0, sizeof(*buf));
+        buf->shm_segsz = seg->size;
+        buf->shm_nattch = (unsigned long)seg->nattch;
+        buf->shm_cpid = getpid();
+        buf->shm_lpid = 0;
+        return 0;
+    case IPC_SET:
+        if (!buf) { errno = EFAULT; return -1; }
+        return 0;
+    case IPC_RMID:
+        free(seg->mem);
+        memset(seg, 0, sizeof(*seg));
+        return 0;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+struct _cube_semset {
+    int used;
+    key_t key;
+    int id;
+    int nsems;
+    unsigned short val[IPC_MAX_SEMS];
+};
+static struct _cube_semset _sem_tab[IPC_SLOTS];
+
+static struct _cube_semset *_sem_find_id(int id) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_sem_tab[i].used && _sem_tab[i].id == id) return &_sem_tab[i];
+    return NULL;
+}
+static struct _cube_semset *_sem_find_key(key_t key) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_sem_tab[i].used && _sem_tab[i].key == key) return &_sem_tab[i];
+    return NULL;
+}
+
+int semget(key_t key, int nsems, int semflg) {
+    struct _cube_semset *set = (key == IPC_PRIVATE) ? NULL : _sem_find_key(key);
+    if (set) {
+        if ((semflg & IPC_CREAT) && (semflg & IPC_EXCL)) { errno = EEXIST; return -1; }
+        return set->id;
+    }
+    if (key != IPC_PRIVATE && !(semflg & IPC_CREAT)) { errno = ENOENT; return -1; }
+    if (nsems <= 0 || nsems > IPC_MAX_SEMS) { errno = EINVAL; return -1; }
+    for (int i = 0; i < IPC_SLOTS; i++) {
+        if (!_sem_tab[i].used) {
+            memset(&_sem_tab[i], 0, sizeof(_sem_tab[i]));
+            _sem_tab[i].used = 1;
+            _sem_tab[i].key = key;
+            _sem_tab[i].id = _ipc_next_id++;
+            _sem_tab[i].nsems = nsems;
+            return _sem_tab[i].id;
+        }
+    }
+    errno = ENOSPC;
+    return -1;
+}
+
+int semop(int semid, struct sembuf *sops, size_t nsops) {
+    struct _cube_semset *set = _sem_find_id(semid);
+    if (!set || !sops || nsops == 0 || nsops > IPC_MAX_SEMS) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < nsops; i++)
+        if (sops[i].sem_num >= set->nsems) { errno = EFBIG; return -1; }
+    for (;;) {
+        int ready = 1;
+        for (size_t i = 0; i < nsops; i++) {
+            struct sembuf *op = &sops[i];
+            if (op->sem_op < 0 && set->val[op->sem_num] < (unsigned short)(-op->sem_op)) ready = 0;
+            if (op->sem_op == 0 && set->val[op->sem_num] != 0) ready = 0;
+        }
+        if (ready) {
+            for (size_t i = 0; i < nsops; i++) {
+                struct sembuf *op = &sops[i];
+                if (op->sem_op > 0) set->val[op->sem_num] += (unsigned short)op->sem_op;
+                else if (op->sem_op < 0) set->val[op->sem_num] -= (unsigned short)(-op->sem_op);
+            }
+            return 0;
+        }
+        if (sops[0].sem_flg & IPC_NOWAIT) { errno = EAGAIN; return -1; }
+        usleep(1000);
+    }
+}
+
+int semctl(int semid, int semnum, int cmd, ...) {
+    struct _cube_semset *set = _sem_find_id(semid);
+    if (!set) { errno = EINVAL; return -1; }
+    va_list ap;
+    va_start(ap, cmd);
+    int result = 0;
+    if (cmd == IPC_RMID) {
+        memset(set, 0, sizeof(*set));
+        va_end(ap);
+        return 0;
+    }
+    if (semnum < 0 || semnum >= set->nsems) { va_end(ap); errno = EINVAL; return -1; }
+    switch (cmd) {
+    case GETPID: result = 0; break;
+    case GETVAL: result = set->val[semnum]; break;
+    case GETNCNT: case GETZCNT: result = 0; break;
+    case SETVAL: set->val[semnum] = (unsigned short)va_arg(ap, int); result = 0; break;
+    case GETALL: {
+        unsigned short *out = va_arg(ap, unsigned short *);
+        if (!out) { result = -1; errno = EFAULT; break; }
+        for (int i = 0; i < set->nsems; i++) out[i] = set->val[i];
+        break;
+    }
+    case SETALL: {
+        unsigned short *in = va_arg(ap, unsigned short *);
+        if (!in) { result = -1; errno = EFAULT; break; }
+        for (int i = 0; i < set->nsems; i++) set->val[i] = in[i];
+        break;
+    }
+    default: result = -1; errno = EINVAL; break;
+    }
+    va_end(ap);
+    return result;
+}
+
+struct _cube_msg {
+    long mtype;
+    size_t len;
+    char *data;
+    struct _cube_msg *next;
+};
+struct _cube_msgq {
+    int used;
+    key_t key;
+    int id;
+    unsigned long qnum;
+    size_t qbytes;
+    struct _cube_msg *head;
+};
+static struct _cube_msgq _msg_tab[IPC_SLOTS];
+
+static struct _cube_msgq *_msg_find_id(int id) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_msg_tab[i].used && _msg_tab[i].id == id) return &_msg_tab[i];
+    return NULL;
+}
+static struct _cube_msgq *_msg_find_key(key_t key) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_msg_tab[i].used && _msg_tab[i].key == key) return &_msg_tab[i];
+    return NULL;
+}
+static void _msg_free(struct _cube_msgq *q) {
+    struct _cube_msg *m = q->head;
+    while (m) {
+        struct _cube_msg *next = m->next;
+        free(m->data);
+        free(m);
+        m = next;
+    }
+    memset(q, 0, sizeof(*q));
+}
+
+int msgget(key_t key, int msgflg) {
+    struct _cube_msgq *q = (key == IPC_PRIVATE) ? NULL : _msg_find_key(key);
+    if (q) {
+        if ((msgflg & IPC_CREAT) && (msgflg & IPC_EXCL)) { errno = EEXIST; return -1; }
+        return q->id;
+    }
+    if (key != IPC_PRIVATE && !(msgflg & IPC_CREAT)) { errno = ENOENT; return -1; }
+    for (int i = 0; i < IPC_SLOTS; i++) {
+        if (!_msg_tab[i].used) {
+            memset(&_msg_tab[i], 0, sizeof(_msg_tab[i]));
+            _msg_tab[i].used = 1;
+            _msg_tab[i].key = key;
+            _msg_tab[i].id = _ipc_next_id++;
+            _msg_tab[i].qbytes = IPC_QBYTES;
+            return _msg_tab[i].id;
+        }
+    }
+    errno = ENOSPC;
+    return -1;
+}
+
+int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
+    struct _cube_msgq *q = _msg_find_id(msqid);
+    if (!q || !msgp) { errno = EINVAL; return -1; }
+    if (msgsz > IPC_MSG_MAX) { errno = EINVAL; return -1; }
+    long mtype = *(const long *)msgp;
+    if (mtype <= 0) { errno = EINVAL; return -1; }
+    for (;;) {
+        if ((size_t)q->qnum + msgsz <= q->qbytes) break;
+        if (msgflg & IPC_NOWAIT) { errno = EAGAIN; return -1; }
+        usleep(1000);
+    }
+    struct _cube_msg *m = (struct _cube_msg *)malloc(sizeof(*m));
+    if (!m) { errno = ENOMEM; return -1; }
+    m->len = msgsz;
+    m->mtype = mtype;
+    m->data = (char *)malloc(msgsz ? msgsz : 1);
+    if (!m->data) { free(m); errno = ENOMEM; return -1; }
+    memcpy(m->data, (const char *)msgp + sizeof(long), msgsz);
+    m->next = NULL;
+    if (!q->head) q->head = m;
+    else {
+        struct _cube_msg *tail = q->head;
+        while (tail->next) tail = tail->next;
+        tail->next = m;
+    }
+    q->qnum++;
+    return 0;
+}
+
+ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
+    struct _cube_msgq *q = _msg_find_id(msqid);
+    if (!q || !msgp) { errno = EINVAL; return -1; }
+    for (;;) {
+        struct _cube_msg *found = NULL;
+        struct _cube_msg *prev_found = NULL;
+        if (msgtyp == 0) {
+            found = q->head;
+            prev_found = NULL;
+        } else if (msgtyp > 0) {
+            struct _cube_msg *p = NULL;
+            for (struct _cube_msg *m = q->head; m; p = m, m = m->next) {
+                if (m->mtype == msgtyp) { found = m; prev_found = p; break; }
+            }
+        } else {
+            long want = -msgtyp;
+            for (struct _cube_msg *m = q->head, *p = NULL; m; p = m, m = m->next) {
+                if (m->mtype <= want && (!found || m->mtype < found->mtype)) {
+                    found = m; prev_found = p;
+                }
+            }
+        }
+        if (found) {
+            if (found->len > msgsz && !(msgflg & MSG_NOERROR)) { errno = E2BIG; return -1; }
+            size_t n = found->len < msgsz ? found->len : msgsz;
+            *(long *)msgp = found->mtype;
+            memcpy((char *)msgp + sizeof(long), found->data, n);
+            if (prev_found) prev_found->next = found->next;
+            else q->head = found->next;
+            free(found->data);
+            free(found);
+            if (q->qnum > 0) q->qnum--;
+            return (ssize_t)n;
+        }
+        if (msgflg & IPC_NOWAIT) { errno = ENOMSG; return -1; }
+        usleep(1000);
+    }
+}
+
+int msgctl(int msqid, int cmd, struct msqid_ds *buf) {
+    struct _cube_msgq *q = _msg_find_id(msqid);
+    if (!q) { errno = EINVAL; return -1; }
+    switch (cmd) {
+    case IPC_STAT:
+        if (!buf) { errno = EFAULT; return -1; }
+        memset(buf, 0, sizeof(*buf));
+        buf->msg_qnum = q->qnum;
+        buf->msg_qbytes = q->qbytes;
+        buf->msg_lspid = 0;
+        buf->msg_lrpid = 0;
+        return 0;
+    case IPC_SET:
+        if (!buf) { errno = EFAULT; return -1; }
+        if (buf->msg_qbytes) q->qbytes = buf->msg_qbytes;
+        return 0;
+    case IPC_RMID:
+        _msg_free(q);
+        return 0;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+struct _cube_mqmsg {
+    unsigned int prio;
+    size_t len;
+    char *data;
+    struct _cube_mqmsg *next;
+};
+struct _cube_mq {
+    int used;
+    char name[64];
+    int id;
+    int unlinked;
+    int refs;
+    long flags;
+    long maxmsg;
+    long msgsize;
+    long curmsgs;
+    struct _cube_mqmsg *head;
+    int notify_set;
+    struct sigevent notify;
+};
+static struct _cube_mq _mq_tab[IPC_SLOTS];
+
+static struct _cube_mq *_mq_find_id(mqd_t id) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_mq_tab[i].used && _mq_tab[i].id == id) return &_mq_tab[i];
+    return NULL;
+}
+static struct _cube_mq *_mq_find_name(const char *name) {
+    for (int i = 0; i < IPC_SLOTS; i++)
+        if (_mq_tab[i].used && !_mq_tab[i].unlinked && strcmp(_mq_tab[i].name, name) == 0)
+            return &_mq_tab[i];
+    return NULL;
+}
+static void _mq_clear(struct _cube_mq *q) {
+    struct _cube_mqmsg *m = q->head;
+    while (m) {
+        struct _cube_mqmsg *next = m->next;
+        free(m->data);
+        free(m);
+        m = next;
+    }
+    memset(q, 0, sizeof(*q));
+}
+static int _mq_name_ok(const char *name) {
+    if (!name || name[0] != '/') return 0;
+    size_t n = strlen(name);
+    if (n < 2 || n >= sizeof(_mq_tab[0].name)) return 0;
+    for (size_t i = 1; i < n; i++) if (name[i] == '/') return 0;
+    return 1;
+}
+
+mqd_t mq_open(const char *name, int oflag, ...) {
+    if (!_mq_name_ok(name)) { errno = EINVAL; return -1; }
+    int create = (oflag & O_CREAT) != 0;
+    int excl = (oflag & O_EXCL) != 0;
+    long maxmsg = 10, msgsize = 1024;
+    mode_t mode = 0;
+    struct mq_attr *attr = NULL;
+    if (create) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        attr = va_arg(ap, struct mq_attr *);
+        va_end(ap);
+        (void)mode;
+        if (attr) {
+            if (attr->mq_maxmsg > 0) maxmsg = attr->mq_maxmsg;
+            if (attr->mq_msgsize > 0) msgsize = attr->mq_msgsize;
+        }
+    }
+    struct _cube_mq *q = _mq_find_name(name);
+    if (q) {
+        if (create && excl) { errno = EEXIST; return -1; }
+        q->refs++;
+        q->flags = (oflag & O_NONBLOCK) ? O_NONBLOCK : 0;
+        return q->id;
+    }
+    if (!create) { errno = ENOENT; return -1; }
+    if (maxmsg > MQ_MSG_MAX || msgsize > MQ_MSG_LIMIT) { errno = EINVAL; return -1; }
+    for (int i = 0; i < IPC_SLOTS; i++) {
+        if (!_mq_tab[i].used) {
+            memset(&_mq_tab[i], 0, sizeof(_mq_tab[i]));
+            _mq_tab[i].used = 1;
+            strcpy(_mq_tab[i].name, name);
+            _mq_tab[i].id = _ipc_next_id++;
+            _mq_tab[i].refs = 1;
+            _mq_tab[i].flags = (oflag & O_NONBLOCK) ? O_NONBLOCK : 0;
+            _mq_tab[i].maxmsg = maxmsg;
+            _mq_tab[i].msgsize = msgsize;
+            return _mq_tab[i].id;
+        }
+    }
+    errno = ENOSPC;
+    return -1;
+}
+
+int mq_close(mqd_t mqdes) {
+    struct _cube_mq *q = _mq_find_id(mqdes);
+    if (!q) { errno = EBADF; return -1; }
+    if (q->refs > 0) q->refs--;
+    if (q->unlinked && q->refs == 0) _mq_clear(q);
+    return 0;
+}
+
+int mq_unlink(const char *name) {
+    if (!_mq_name_ok(name)) { errno = EINVAL; return -1; }
+    struct _cube_mq *q = _mq_find_name(name);
+    if (!q) { errno = ENOENT; return -1; }
+    q->unlinked = 1;
+    if (q->refs == 0) _mq_clear(q);
+    return 0;
+}
+
+static void _mq_notify_fire(struct _cube_mq *q) {
+    if (!q->notify_set) return;
+    int signo = q->notify.sigev_signo;
+    struct sigevent ev = q->notify;
+    q->notify_set = 0;
+    if (signo > 0) kill(getpid(), signo);
+    else if (ev.sigev_notify == SIGEV_THREAD && ev.sigev_notify_function)
+        ev.sigev_notify_function(ev.sigev_value);
+}
+
+static int _mq_insert(struct _cube_mq *q, const char *msg, size_t len, unsigned int prio) {
+    struct _cube_mqmsg *m = (struct _cube_mqmsg *)malloc(sizeof(*m));
+    if (!m) { errno = ENOMEM; return -1; }
+    m->prio = prio;
+    m->len = len;
+    m->data = (char *)malloc(len ? len : 1);
+    if (!m->data) { free(m); errno = ENOMEM; return -1; }
+    memcpy(m->data, msg, len);
+    m->next = NULL;
+    struct _cube_mqmsg **pp = &q->head;
+    while (*pp && (*pp)->prio >= prio) pp = &(*pp)->next;
+    m->next = *pp;
+    *pp = m;
+    q->curmsgs++;
+    if (q->curmsgs == 1) _mq_notify_fire(q);
+    return 0;
+}
+
+static int _mq_send_common(struct _cube_mq *q, const char *msg, size_t len,
+                           unsigned int prio, const struct timespec *abs_timeout) {
+    if (!q || (!msg && len)) { errno = EINVAL; return -1; }
+    if (len > (size_t)q->msgsize) { errno = EMSGSIZE; return -1; }
+    while (q->curmsgs >= q->maxmsg) {
+        if (!abs_timeout) {
+            if (q->flags & O_NONBLOCK) { errno = EAGAIN; return -1; }
+            usleep(1000);
+            continue;
+        }
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
+        if (now.tv_sec > abs_timeout->tv_sec ||
+            (now.tv_sec == abs_timeout->tv_sec && now.tv_nsec >= abs_timeout->tv_nsec)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        usleep(1000);
+    }
+    return _mq_insert(q, msg ? msg : "", len, prio);
+}
+
+int mq_send(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned int msg_prio) {
+    return _mq_send_common(_mq_find_id(mqdes), msg_ptr, msg_len, msg_prio, NULL);
+}
+
+int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
+                 unsigned int msg_prio, const struct timespec *abs_timeout) {
+    return _mq_send_common(_mq_find_id(mqdes), msg_ptr, msg_len, msg_prio, abs_timeout);
+}
+
+static ssize_t _mq_receive_common(struct _cube_mq *q, char *msg, size_t len,
+                                  unsigned int *prio, const struct timespec *abs_timeout) {
+    if (!q || !msg) { errno = EINVAL; return -1; }
+    while (q->curmsgs == 0) {
+        if (!abs_timeout) {
+            if (q->flags & O_NONBLOCK) { errno = EAGAIN; return -1; }
+            usleep(1000);
+            continue;
+        }
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
+        if (now.tv_sec > abs_timeout->tv_sec ||
+            (now.tv_sec == abs_timeout->tv_sec && now.tv_nsec >= abs_timeout->tv_nsec)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        usleep(1000);
+    }
+    struct _cube_mqmsg *m = q->head;
+    if (!m) { errno = EAGAIN; return -1; }
+    if (m->len > len) { errno = EMSGSIZE; return -1; }
+    memcpy(msg, m->data, m->len);
+    if (prio) *prio = m->prio;
+    q->head = m->next;
+    q->curmsgs--;
+    ssize_t ret = (ssize_t)m->len;
+    free(m->data);
+    free(m);
+    return ret;
+}
+
+ssize_t mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned int *msg_prio) {
+    return _mq_receive_common(_mq_find_id(mqdes), msg_ptr, msg_len, msg_prio, NULL);
+}
+
+ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr, size_t msg_len,
+                        unsigned int *msg_prio, const struct timespec *abs_timeout) {
+    return _mq_receive_common(_mq_find_id(mqdes), msg_ptr, msg_len, msg_prio, abs_timeout);
+}
+
+int mq_notify(mqd_t mqdes, const struct sigevent *notification) {
+    struct _cube_mq *q = _mq_find_id(mqdes);
+    if (!q) { errno = EBADF; return -1; }
+    if (!notification) { q->notify_set = 0; return 0; }
+    if (q->notify_set) { errno = EBUSY; return -1; }
+    q->notify = *notification;
+    q->notify_set = 1;
+    return 0;
+}
+
+int mq_getattr(mqd_t mqdes, struct mq_attr *mqstat) {
+    struct _cube_mq *q = _mq_find_id(mqdes);
+    if (!q || !mqstat) { errno = EBADF; return -1; }
+    mqstat->mq_flags = q->flags;
+    mqstat->mq_maxmsg = q->maxmsg;
+    mqstat->mq_msgsize = q->msgsize;
+    mqstat->mq_curmsgs = q->curmsgs;
+    return 0;
+}
+
+int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat, struct mq_attr *omqstat) {
+    struct _cube_mq *q = _mq_find_id(mqdes);
+    if (!q || !mqstat) { errno = EBADF; return -1; }
+    if (omqstat) {
+        omqstat->mq_flags = q->flags;
+        omqstat->mq_maxmsg = q->maxmsg;
+        omqstat->mq_msgsize = q->msgsize;
+        omqstat->mq_curmsgs = q->curmsgs;
+    }
+    q->flags = mqstat->mq_flags & O_NONBLOCK;
+    return 0;
+}
+
+/* POSIX shared memory: файл в /tmp, который можно отобразить через mmap. */
+static int _shm_path(const char *name, char *out, size_t cap) {
+    if (!name || name[0] != '/' || strlen(name) > 200) { errno = EINVAL; return -1; }
+    snprintf(out, cap, "/tmp%s", name);
+    return 0;
+}
+
+int shm_open(const char *name, int oflag, mode_t mode) {
+    char path[256];
+    if (_shm_path(name, path, sizeof(path)) != 0) return -1;
+    return open(path, oflag, mode);
+}
+
+int shm_unlink(const char *name) {
+    char path[256];
+    if (_shm_path(name, path, sizeof(path)) != 0) return -1;
+    return unlink(path);
+}
+
+/* === posix_spawn: fork + execve с файловыми действиями и атрибутами === */
+static int _spawn_apply_actions(const posix_spawn_file_actions_t *fa) {
+    if (!fa) return 0;
+    for (int i = 0; i < fa->__count; i++) {
+        const posix_spawn_file_action_t *a = &fa->__actions[i];
+        if (a->type == 0) {
+            if (close(a->fd) != 0 && errno != EBADF) return -1;
+        } else if (a->type == 1) {
+            if (dup2(a->fd, a->newfd) < 0) return -1;
+        } else if (a->type == 2) {
+            int fd = open(a->path, a->oflag, a->mode);
+            if (fd < 0) return -1;
+            if (fd != a->fd) {
+                if (dup2(fd, a->fd) < 0) { close(fd); return -1; }
+                close(fd);
+            }
+        }
+    }
+    return 0;
+}
+
 int posix_spawn(pid_t *pid, const char *path,
                 const posix_spawn_file_actions_t *file_actions,
                 const posix_spawnattr_t *attrp,
                 char *const argv[], char *const envp[]) {
-    (void)file_actions; (void)attrp; (void)argv; (void)envp;
+    (void)argv; (void)envp;
     if (!path) return EINVAL;
     pid_t p = fork();
     if (p < 0) return errno;
     if (p == 0) {
-        execve(path, NULL, NULL);
+        if (_spawn_apply_actions(file_actions) != 0) _exit(127);
+        if (attrp) {
+            if ((attrp->__flags & POSIX_SPAWN_SETSIGMASK) != 0)
+                sigprocmask(SIG_SETMASK, &attrp->__sigmask, NULL);
+            if ((attrp->__flags & POSIX_SPAWN_SETPGROUP) != 0)
+                setpgid(0, attrp->__pgroup);
+        }
+        execve(path, argv, envp);
         _exit(127);
     }
     if (pid) *pid = p;
     return 0;
 }
+
 int posix_spawnp(pid_t *pid, const char *file,
                  const posix_spawn_file_actions_t *file_actions,
                  const posix_spawnattr_t *attrp,
                  char *const argv[], char *const envp[]) {
-    return posix_spawn(pid, file, file_actions, attrp, argv, envp);
+    if (!file) return EINVAL;
+    if (strchr(file, '/')) return posix_spawn(pid, file, file_actions, attrp, argv, envp);
+    char full[256];
+    snprintf(full, sizeof(full), "/bin/%s", file);
+    return posix_spawn(pid, full, file_actions, attrp, argv, envp);
 }
-int posix_spawnattr_init(posix_spawnattr_t *attr) { if (attr) attr->__flags = 0; return 0; }
+
+int posix_spawnattr_init(posix_spawnattr_t *attr) {
+    if (!attr) return EINVAL;
+    memset(attr, 0, sizeof(*attr));
+    return 0;
+}
 int posix_spawnattr_destroy(posix_spawnattr_t *attr) { (void)attr; return 0; }
-int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa) { if (fa) fa->__dummy = 0; return 0; }
+int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa) {
+    if (!fa) return EINVAL;
+    memset(fa, 0, sizeof(*fa));
+    return 0;
+}
 int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa) { (void)fa; return 0; }
-int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *fa, int fd) { (void)fa; (void)fd; return 0; }
-int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd, int newfd) { (void)fa; (void)fd; (void)newfd; return 0; }
-int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd, const char *path, int oflag, mode_t mode) { (void)fa; (void)fd; (void)path; (void)oflag; (void)mode; return 0; }
+int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *fa, int fd) {
+    if (!fa || fa->__count >= POSIX_SPAWN_MAX_ACTIONS || fd < 0) return EINVAL;
+    posix_spawn_file_action_t *a = &fa->__actions[fa->__count++];
+    memset(a, 0, sizeof(*a));
+    a->type = 0;
+    a->fd = fd;
+    return 0;
+}
+int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd, int newfd) {
+    if (!fa || fa->__count >= POSIX_SPAWN_MAX_ACTIONS || fd < 0 || newfd < 0) return EINVAL;
+    posix_spawn_file_action_t *a = &fa->__actions[fa->__count++];
+    memset(a, 0, sizeof(*a));
+    a->type = 1;
+    a->fd = fd;
+    a->newfd = newfd;
+    return 0;
+}
+int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *fa, int fd,
+                                     const char *path, int oflag, mode_t mode) {
+    if (!fa || !path || fa->__count >= POSIX_SPAWN_MAX_ACTIONS || fd < 0) return EINVAL;
+    if (strlen(path) >= sizeof(fa->__actions[0].path)) return ENAMETOOLONG;
+    posix_spawn_file_action_t *a = &fa->__actions[fa->__count++];
+    memset(a, 0, sizeof(*a));
+    a->type = 2;
+    a->fd = fd;
+    strcpy(a->path, path);
+    a->oflag = oflag;
+    a->mode = mode;
+    return 0;
+}
 
 /* === POSIX AIO: синхронное выполнение с таблицей результатов === */
 #define AIO_SLOTS 16

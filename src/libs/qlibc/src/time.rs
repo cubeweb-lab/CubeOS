@@ -1,10 +1,16 @@
 // Функции работы со временем и часами (time.h).
 // Редактировал: CubeDev
 
-use crate::errno::{check_syscall, set_errno, EFAULT, EINVAL, ENOSYS};
+use crate::errno::{check_syscall, set_errno, EFAULT, EINVAL};
 use crate::ctype::tolower;
+use core::sync::atomic::{AtomicI64, Ordering};
 
 pub use cube_syscall::{TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
+
+// Поправка реального времени, заданная через clock_settime/settimeofday.
+// Ядро CubeOS не имеет сисколла установки часов, поэтому смещение хранится в libc.
+static REALTIME_OFFSET_SEC: AtomicI64 = AtomicI64::new(0);
+static REALTIME_OFFSET_NSEC: AtomicI64 = AtomicI64::new(0);
 
 /// Разница между двумя моментами времени в секундах
 #[cfg_attr(target_os = "none", no_mangle)]
@@ -20,7 +26,29 @@ pub unsafe extern "C" fn clock_gettime(clk_id: i32, tp: *mut TimeSpec) -> i32 {
         return -1;
     }
 
-    check_syscall(cube_syscall::clock_gettime(clk_id as usize, &mut *tp)) as i32
+    let ret = check_syscall(cube_syscall::clock_gettime(clk_id as usize, &mut *tp)) as i32;
+    if ret != 0 {
+        return ret;
+    }
+
+    if clk_id == CLOCK_REALTIME as i32 {
+        let off_sec = REALTIME_OFFSET_SEC.load(Ordering::SeqCst);
+        let off_nsec = REALTIME_OFFSET_NSEC.load(Ordering::SeqCst);
+        if off_sec != 0 || off_nsec != 0 {
+            let mut sec = (*tp).tv_sec.wrapping_add(off_sec);
+            let mut nsec = (*tp).tv_nsec.wrapping_add(off_nsec);
+            if nsec >= 1_000_000_000 {
+                nsec -= 1_000_000_000;
+                sec = sec.wrapping_add(1);
+            } else if nsec < 0 {
+                nsec += 1_000_000_000;
+                sec = sec.wrapping_sub(1);
+            }
+            (*tp).tv_sec = sec;
+            (*tp).tv_nsec = nsec;
+        }
+    }
+    0
 }
 
 /// Возвращает разрешение указанных часов
@@ -39,11 +67,39 @@ pub unsafe extern "C" fn clock_getres(clk_id: i32, res: *mut TimeSpec) -> i32 {
     0
 }
 
-/// Установка системного времени не поддерживается
+/// Устанавливает системное время (через поправку в libc для CLOCK_REALTIME)
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn clock_settime(_clk_id: i32, _tp: *const TimeSpec) -> i32 {
-    set_errno(ENOSYS);
-    -1
+pub unsafe extern "C" fn clock_settime(clk_id: i32, tp: *const TimeSpec) -> i32 {
+    if tp.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    if clk_id != CLOCK_REALTIME as i32 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if (*tp).tv_nsec < 0 || (*tp).tv_nsec >= 1_000_000_000 {
+        set_errno(EINVAL);
+        return -1;
+    }
+
+    let mut now = TimeSpec::default();
+    if check_syscall(cube_syscall::clock_gettime(CLOCK_REALTIME as usize, &mut now)) != 0 {
+        return -1;
+    }
+
+    let mut off_sec = (*tp).tv_sec.wrapping_sub(now.tv_sec);
+    let mut off_nsec = (*tp).tv_nsec.wrapping_sub(now.tv_nsec);
+    if off_nsec < 0 {
+        off_nsec += 1_000_000_000;
+        off_sec = off_sec.wrapping_sub(1);
+    } else if off_nsec >= 1_000_000_000 {
+        off_nsec -= 1_000_000_000;
+        off_sec = off_sec.wrapping_add(1);
+    }
+    REALTIME_OFFSET_SEC.store(off_sec, Ordering::SeqCst);
+    REALTIME_OFFSET_NSEC.store(off_nsec, Ordering::SeqCst);
+    0
 }
 
 /// Приостанавливает выполнение на интервал `req`

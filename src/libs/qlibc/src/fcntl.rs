@@ -21,7 +21,19 @@ pub unsafe extern "C" fn open(path: *const u8, flags: i32) -> i32 {
 
     let len = strlen(path);
     let slice = core::slice::from_raw_parts(path, len);
-    check_syscall(cube_syscall::open(slice, flags as usize)) as i32
+    let mut resolved = [0u8; crate::unistd::PATH_BUF_MAX];
+    let rlen = match crate::unistd::resolve_symlinks(slice, &mut resolved) {
+        Ok(n) => n,
+        Err(e) => {
+            set_errno(e);
+            return -1;
+        }
+    };
+    let ret = check_syscall(cube_syscall::open(&resolved[..rlen], flags as usize)) as i32;
+    if ret >= 0 {
+        crate::unistd::fd_record_path(ret, &resolved[..rlen]);
+    }
+    ret
 }
 
 
@@ -72,6 +84,37 @@ pub unsafe extern "C" fn stat(path: *const u8, buf: *mut Stat) -> i32 {
 
     let len = strlen(path);
     let slice = core::slice::from_raw_parts(path, len);
+    let mut resolved = [0u8; crate::unistd::PATH_BUF_MAX];
+    let rlen = match crate::unistd::resolve_symlinks(slice, &mut resolved) {
+        Ok(n) => n,
+        Err(e) => {
+            set_errno(e);
+            return -1;
+        }
+    };
+    check_syscall(cube_syscall::stat(&resolved[..rlen], &mut *buf)) as i32
+}
+
+
+/// Получает метаданные файла без перехода по символической ссылке
+#[cfg_attr(target_os = "none", no_mangle)]
+pub unsafe extern "C" fn lstat(path: *const u8, buf: *mut Stat) -> i32 {
+    if path.is_null() || buf.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+
+    let len = strlen(path);
+    let slice = core::slice::from_raw_parts(path, len);
+    if let Some(target_len) = crate::unistd::symlink_target_len(slice) {
+        let st = &mut *buf;
+        *st = Stat::default();
+        st.st_mode = 0o120777; // S_IFLNK | 0777
+        st.st_nlink = 1;
+        st.st_size = target_len as u64;
+        st.st_blksize = 4096;
+        return 0;
+    }
     check_syscall(cube_syscall::stat(slice, &mut *buf)) as i32
 }
 
@@ -115,8 +158,32 @@ pub extern "C" fn posix_fadvise(_fd: i32, _offset: i64, _len: i64, _advice: i32)
     0
 }
 
-/// Резервирует место в файле (не поддерживается)
+/// Гарантирует место в файле, увеличивая его до offset+len
 #[cfg_attr(target_os = "none", no_mangle)]
-pub extern "C" fn posix_fallocate(_fd: i32, _offset: i64, _len: i64) -> i32 {
-    crate::errno::ENOSYS
+pub extern "C" fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32 {
+    if fd < 0 {
+        return crate::errno::EBADF;
+    }
+    if offset < 0 || len < 0 {
+        return crate::errno::EINVAL;
+    }
+    let end = match offset.checked_add(len) {
+        Some(v) => v,
+        None => return crate::errno::EOVERFLOW,
+    };
+    if len == 0 {
+        return 0;
+    }
+
+    let mut st = Stat::default();
+    if check_syscall(cube_syscall::fstat(fd as usize, &mut st)) < 0 {
+        return crate::errno::get_errno();
+    }
+    if end <= st.st_size as i64 {
+        return 0;
+    }
+    if crate::unistd::ftruncate(fd, end) != 0 {
+        return crate::errno::get_errno();
+    }
+    0
 }
