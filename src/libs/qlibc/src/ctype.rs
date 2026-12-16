@@ -53,6 +53,36 @@ pub extern "C" fn isprint(c: i32) -> i32 {
 
 #[inline]
 #[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn isgraph(c: i32) -> i32 {
+    (c > 0x20 && c <= 0x7E) as i32
+}
+
+#[inline]
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn isblank(c: i32) -> i32 {
+    (c == b' ' as i32 || c == b'\t' as i32) as i32
+}
+
+#[inline]
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn ispunct(c: i32) -> i32 {
+    (isgraph(c) != 0 && isalnum(c) == 0) as i32
+}
+
+#[inline]
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn isascii(c: i32) -> i32 {
+    ((0..=0x7F).contains(&c)) as i32
+}
+
+#[inline]
+#[cfg_attr(target_os = "none", no_mangle)]
+pub extern "C" fn toascii(c: i32) -> i32 {
+    c & 0x7F
+}
+
+#[inline]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub extern "C" fn iscntrl(c: i32) -> i32 {
     ((c >= 0 && c < 0x20) || c == 0x7F) as i32
 }

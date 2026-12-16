@@ -18,6 +18,10 @@ typedef uint32_t speed_t;
 #define TCIFLUSH  0
 #define TCOFLUSH  1
 #define TCIOFLUSH 2
+#define TCOOFF 0
+#define TCOON  1
+#define TCIOFF 2
+#define TCION  3
 
 #define ECHO   0000010
 #define ECHOE  0000020
@@ -25,7 +29,9 @@ typedef uint32_t speed_t;
 #define ECHONL 0000100
 #define ICANON 0000002
 #define ISIG   0000001
+#define IEXTEN 0100000
 #define ONLCR  0000004
+#define OPOST  0000001
 #define BRKINT 0000002
 #define INLCR  0000100
 #define ICRNL  0000400
@@ -34,6 +40,17 @@ typedef uint32_t speed_t;
 #define IXANY  0004000
 #define IXOFF  0010000
 #define IMAXBEL 0020000
+#define IGNBRK 0000001
+#define IGNPAR 0000004
+#define PARMRK 0000010
+#define ISTRIP 0000040
+#define IGNCR  0000200
+#define CSIZE  0000060
+#define CS8    0000060
+#define CSTOPB 0000100
+#define CREAD  0000200
+#define PARENB 0000400
+#define PARODD 0001000
 
 #define B0       0000000
 #define B50      0000001
@@ -74,6 +91,8 @@ struct termios {
     tcflag_t c_lflag;
     cc_t     c_line;
     cc_t     c_cc[NCCS];
+    speed_t  c_ispeed;
+    speed_t  c_ospeed;
 };
 
 struct winsize {
@@ -86,5 +105,13 @@ struct winsize {
 int tcgetattr(int fd, struct termios *termios_p);
 int tcsetattr(int fd, int optional_actions, const struct termios *termios_p);
 int tcflush(int fd, int queue_selector);
+int tcdrain(int fd);
+int tcflow(int fd, int action);
+int tcsendbreak(int fd, int duration);
+
+speed_t cfgetospeed(const struct termios *termios_p);
+speed_t cfgetispeed(const struct termios *termios_p);
+int cfsetospeed(struct termios *termios_p, speed_t speed);
+int cfsetispeed(struct termios *termios_p, speed_t speed);
 
 #endif

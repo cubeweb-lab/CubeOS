@@ -4,6 +4,8 @@
 #define _CUBE_SYS_STAT_H
 
 #include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
 
 #define S_IFMT   0170000
 #define S_IFSOCK 0140000
@@ -38,28 +40,38 @@
 #define S_IWOTH 00002
 #define S_IXOTH 00001
 
+#define UTIME_NOW  ((1l << 30) - 1l)
+#define UTIME_OMIT ((1l << 30) - 2l)
+
 struct stat {
-    uint64_t st_dev;
-    uint64_t st_ino;
-    uint32_t st_mode;
-    uint32_t st_nlink;
-    uint32_t st_uid;
-    uint32_t st_gid;
-    uint64_t st_rdev;
-    uint64_t st_size;
-    uint64_t st_blksize;
-    uint64_t st_blocks;
-    int64_t  st_atime;
-    int64_t  st_mtime;
-    int64_t  st_ctime;
+    dev_t    st_dev;
+    ino_t    st_ino;
+    mode_t   st_mode;
+    nlink_t  st_nlink;
+    uid_t    st_uid;
+    gid_t    st_gid;
+    dev_t    st_rdev;
+    off_t    st_size;
+    blksize_t st_blksize;
+    blkcnt_t st_blocks;
+    time_t   st_atime;
+    time_t   st_mtime;
+    time_t   st_ctime;
 };
 
 int stat(const char *path, struct stat *buf);
 int fstat(int fd, struct stat *buf);
-static inline int lstat(const char *path, struct stat *buf) { return stat(path, buf); }
-int mkdir(const char *path, uint32_t mode);
-int chmod(const char *pathname, uint32_t mode);
-int mknod(const char *pathname, uint32_t mode, uint64_t dev);
-uint32_t umask(uint32_t mask);
+int lstat(const char *path, struct stat *buf);
+int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
+int mkdir(const char *path, mode_t mode);
+int mkdirat(int dirfd, const char *pathname, mode_t mode);
+int chmod(const char *pathname, mode_t mode);
+int fchmod(int fd, mode_t mode);
+int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags);
+int mkfifo(const char *pathname, mode_t mode);
+int mknod(const char *pathname, mode_t mode, dev_t dev);
+mode_t umask(mode_t mask);
+int futimens(int fd, const struct timespec times[2]);
+int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags);
 
 #endif
