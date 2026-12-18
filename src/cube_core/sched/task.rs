@@ -82,7 +82,8 @@ impl Task {
     }
 
     pub fn is_user(&self) -> bool {
-        self.cr3 != 0
+        // у задач ядра нет пользовательской точки входа, по ней их и отличаем
+        self.cr3 != 0 && self.user_rip != 0
     }
 }
 

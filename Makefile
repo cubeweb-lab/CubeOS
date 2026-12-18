@@ -58,6 +58,7 @@ system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) config/boot.cfg 
 	cp $(KERNEL) $(SYSTEM_STAGE)/system/kernel/cubecore_1-0-0-dev.elf
 	cp $(CSH) $(SYSTEM_STAGE)/bin/csh
 	cp $(SPARKD) $(SYSTEM_STAGE)/bin/sparkd
+	cp busybox/busybox $(SYSTEM_STAGE)/bin/busybox
 	cp $(GFXDEMO) $(SYSTEM_STAGE)/bin/gfxdemo
 	cp config/boot.cfg $(SYSTEM_STAGE)/system/config/boot.cfg
 	cp config/startup.cfg $(SYSTEM_STAGE)/system/config/startup.cfg
@@ -107,7 +108,7 @@ $(KERNEL): $(BUILD)/boot.o $(BUILD)/ata.o $(ZIG_OBJ) $(KERNEL_LIB) linker.ld
 
 $(CSH): FORCE
 	cd src/apps/csh && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
-		$(CARGO) build -Z build-std=core,compiler_builtins \
+		$(CARGO) build -Z build-std=core,alloc,compiler_builtins \
 		--target $(TARGET) --release --target-dir ../../../target/apps
 
 $(SPARKD): FORCE

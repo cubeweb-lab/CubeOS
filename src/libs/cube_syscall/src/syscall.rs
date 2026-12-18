@@ -301,14 +301,10 @@ pub fn exec(args: &[&[u8]]) -> isize {
     let mut pos = 0;
     for arg in args {
         if pos + arg.len() + 1 > buf.len() {
-            return -1;
+            return -7;
         }
         buf[pos..pos + arg.len()].copy_from_slice(arg);
         pos += arg.len();
-        buf[pos] = 0;
-        pos += 1;
-    }
-    if pos < buf.len() {
         buf[pos] = 0;
         pos += 1;
     }

@@ -47,6 +47,9 @@ pub struct LoadedProgram {
     pub entry_point: u64,
     pub base_addr: u64,
     pub size: u64,
+    pub phoff: u64,
+    pub phentsize: u16,
+    pub phnum: u16,
 }
 
 fn read_phdr(data: &[u8], header: &Elf64Header, idx: usize) -> Option<Elf64Phdr> {
@@ -153,6 +156,9 @@ pub fn load_elf(data: &[u8], space: &mut AddressSpace) -> Option<LoadedProgram> 
         entry_point: header.e_entry,
         base_addr,
         size: end_addr - base_addr,
+        phoff: header.e_phoff,
+        phentsize: header.e_phentsize,
+        phnum: header.e_phnum,
     })
 }
 

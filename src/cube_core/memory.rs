@@ -69,7 +69,7 @@ pub fn set_mapped_limit(limit: u64) {
     unsafe { MAPPED_LIMIT = limit };
 }
 
-pub fn init(memory_map: &[MemoryMapEntry]) {
+pub fn init(memory_map: &[MemoryMapEntry], boot_data_end: u64) {
     unsafe {
         let mut max_phys = BOOT_MAPPED;
         for entry in memory_map {
@@ -80,21 +80,23 @@ pub fn init(memory_map: &[MemoryMapEntry]) {
         }
 
         let kernel_end = &_kernel_end as *const u8 as usize as u64;
-        max_phys = max_phys.max(kernel_end).min(MAX_PHYS);
+        let shared_end = kernel_end.max(boot_data_end);
+        max_phys = max_phys.max(shared_end).min(MAX_PHYS);
         let max_pages = ((max_phys + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as usize;
 
-        // The boot stack occupies the 0x40000 bytes below `_kernel_end` and
-        // grows down, so the bitmap can start exactly there.
-        let bitmap_addr = (&_kernel_end as *const u8 as usize + 7) & !7usize;
+        // битовая карта не должна попадать ни в ядро, ни в модуль multiboot,
+        // поэтому кладём её после всех занятых при загрузке данных
+        let bitmap_phys = (shared_end + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         let words = (max_pages + 63) / 64;
-        let bitmap = bitmap_addr as *mut u64;
+        let bitmap_bytes = words * 8;
+        let bitmap_addr = phys_to_virt(bitmap_phys) as *mut u64;
 
-        BITMAP = bitmap;
+        BITMAP = bitmap_addr;
         BITMAP_WORDS = words;
         MAPPED_LIMIT = BOOT_MAPPED;
         LAST_FREE_PAGE = 0;
 
-        ptr::write_bytes(bitmap as *mut u8, 0, words * 8);
+        ptr::write_bytes(bitmap_addr as *mut u8, 0, bitmap_bytes);
 
         let mut total_pages: usize = 0;
         let mut free_pages: usize = 0;
@@ -118,10 +120,20 @@ pub fn init(memory_map: &[MemoryMapEntry]) {
             }
         }
 
-        // Kernel image, boot stack and the PMM bitmap itself are never allocatable.
-        let bitmap_end = bitmap_addr + words * 8;
-        let reserved_pages = ((bitmap_end + PAGE_SIZE - 1) / PAGE_SIZE).min(max_pages);
-        for page in 0..reserved_pages {
+        // низкая память с ядром и стеком загрузчика недоступна аллокатору
+        let low_reserved_pages = ((kernel_end + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as usize;
+        for page in 0..low_reserved_pages.min(max_pages) {
+            let (word, bit) = page_bit(page);
+            if *BITMAP.add(word) & bit != 0 {
+                *BITMAP.add(word) &= !bit;
+                free_pages -= 1;
+            }
+        }
+        // саму битовую карту тоже нужно зарезервировать
+        let bitmap_first = (bitmap_phys / PAGE_SIZE as u64) as usize;
+        let bitmap_last =
+            ((bitmap_phys + bitmap_bytes as u64 + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as usize;
+        for page in bitmap_first..bitmap_last.min(max_pages) {
             let (word, bit) = page_bit(page);
             if *BITMAP.add(word) & bit != 0 {
                 *BITMAP.add(word) &= !bit;
@@ -135,6 +147,28 @@ pub fn init(memory_map: &[MemoryMapEntry]) {
         // Frames above the boot mapping can only be allocated once they are
         // reachable through the direct map.
         crate::vmm::extend_direct_map(max_phys);
+    }
+}
+
+/// помечает физический диапазон [start, end) занятым в битовой карте.
+/// нужно для областей, которые не описаны как ядро, но уже содержат данные:
+/// например, модуль multiboot с образом ram-диска.
+pub fn reserve_range(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let _guard = PMM_LOCK.lock();
+    unsafe {
+        let first = (start / PAGE_SIZE as u64) as usize;
+        let last = ((end + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as usize;
+        let limit = TOTAL_PAGES.min(last).min(BITMAP_WORDS * 64);
+        for page in first..limit {
+            let (word, bit) = page_bit(page);
+            if *BITMAP.add(word) & bit != 0 {
+                *BITMAP.add(word) &= !bit;
+                FREE_PAGES = FREE_PAGES.saturating_sub(1);
+            }
+        }
     }
 }
 
