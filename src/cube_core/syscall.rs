@@ -726,8 +726,12 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
 
                             if let Some(ch) = next_ch {
                                 *buf.add(n) = ch;
-                                crate::serial::send_byte(ch);
-                                crate::vesa_log::console_putc(ch);
+                                // управляющие символы обрабатывает оболочка, иначе
+                                // backspace из ядра стирает символ приглашения
+                                if ch == b'\n' || ch == b'\t' || (ch >= 0x20 && ch != 0x7f) {
+                                    crate::serial::send_byte(ch);
+                                    crate::vesa_log::console_putc(ch);
+                                }
                                 n += 1;
                                 if ch == b'\n' { break; }
                             } else if n == 0 {
