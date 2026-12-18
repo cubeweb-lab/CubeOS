@@ -6,5 +6,5 @@ edition = "2024"
 [dependencies]
 # Математическая библиотека libm для хост-тестирования
 # Редактировал: CubeDev
-libm = { path = "../../src/libs/libm" }
+libm = { package = "cube_libm", path = "../../src/libs/libm" }
 qlibc = { path = "../../src/libs/qlibc" }

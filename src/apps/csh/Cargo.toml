@@ -7,7 +7,7 @@ edition = "2021"
 cube_syscall = { path = "../../libs/cube_syscall" }
 # Математическая библиотека libm (no_std) и базовая qlibc
 # Редактировал: CubeDev
-libm = { path = "../../libs/libm" }
+libm = { package = "cube_libm", path = "../../libs/libm" }
 qlibc = { path = "../../libs/qlibc" }
 
 [lib]
