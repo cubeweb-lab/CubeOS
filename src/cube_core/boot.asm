@@ -71,7 +71,7 @@ start:
     mov cr3, eax
 
     mov eax, cr4
-    or eax, 0x620     ; PAE | OSFXSR | OSXMMEXCPT
+    or eax, 0x620     ; pae | osfxsr | osxmmexcpt
     mov cr4, eax
 
     ; без этого SSE-инструкции в пользовательских программах дают #UD

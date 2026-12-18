@@ -99,7 +99,7 @@ fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]], aux: &[(u64, u64)]) -> 
         }
         off += 16;
     }
-    // AT_NULL закрывает auxv, иначе libc читает стек до неотображённой страницы
+    // at_null закрывает auxv, иначе libc читает стек до неотображённой страницы
     if !aspace.write_user_bytes(off as u64, &0u64.to_le_bytes()) {
         return None;
     }
@@ -138,7 +138,7 @@ pub(crate) fn spawn_program_args(
 
     let default_args = [path.as_bytes()];
     let argv = if args.is_empty() { &default_args[..] } else { args };
-    // Linux ABI: auxv нужен glibc и busybox, иначе старт читает мусор
+    // linux abi: auxv нужен glibc и busybox, иначе старт читает мусор
     let aux = [
         (6u64, 4096u64),
         (3, program.base_addr + program.phoff),

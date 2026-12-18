@@ -512,7 +512,7 @@ fn scancode_to_ascii(sc: u8) -> Option<u8> {
     if sc & 0x80 != 0 { return None; }
     const MAP: [u8; 0x3A] = [
         0, 0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0',
-        b'-', b'=', 0, 0,
+        b'-', b'=', b'\x08', b'\t',
         b'q', b'w', b'e', b'r', b't', b'y', b'u', b'i', b'o', b'p',
         b'[', b']', b'\n', 0,
         b'a', b's', b'd', b'f', b'g', b'h', b'j', b'k', b'l',
