@@ -16,6 +16,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <termios.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <sys/time.h>
 #include <sys/times.h>
@@ -1049,28 +1050,40 @@ int ioctl(int fd, unsigned long req, ...) {
     va_end(ap);
 
     switch (req) {
-    case 0x5401: /* TCGETS */
+    case TCGETS:
         return tcgetattr(fd, (struct termios *)arg);
-    case 0x5402: /* TCSETS */
-    case 0x5403: /* TCSETSW */
-    case 0x5404: /* TCSETSF */
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
         return tcsetattr(fd, TCSANOW, (const struct termios *)arg);
-    case 0x540B: /* TCFLSH */
+    case TCSBRK:
+        return tcdrain(fd);
+    case TCXONC:
+        return tcflow(fd, arg ? (int)(long)arg : TCIOFLUSH);
+    case TCFLSH:
         return tcflush(fd, arg ? (int)(long)arg : TCIOFLUSH);
-    case 0x5413: /* TIOCGWINSZ */
+    case TIOCSCTTY:
+        return 0;
+    case TIOCGPGRP:
+        if (!arg) { errno = EFAULT; return -1; }
+        *(pid_t *)arg = getpgrp();
+        return 0;
+    case TIOCSPGRP:
+        return 0;
+    case TIOCGWINSZ:
         if (!arg) { errno = EFAULT; return -1; }
         ((struct winsize *)arg)->ws_row = 25;
         ((struct winsize *)arg)->ws_col = 80;
         ((struct winsize *)arg)->ws_xpixel = 0;
         ((struct winsize *)arg)->ws_ypixel = 0;
         return 0;
-    case 0x5414: /* TIOCSWINSZ */
+    case TIOCSWINSZ:
         return 0;
-    case 0x541B: /* FIONREAD */
+    case FIONREAD:
         if (!arg) { errno = EFAULT; return -1; }
         *(int *)arg = 0;
         return 0;
-    case 0x5421: /* FIONBIO */
+    case FIONBIO:
         if (!arg) { errno = EFAULT; return -1; }
         {
             int fl = fcntl(fd, F_GETFL, 0);
@@ -1079,13 +1092,7 @@ int ioctl(int fd, unsigned long req, ...) {
             else fl &= ~O_NONBLOCK;
             return fcntl(fd, F_SETFL, fl);
         }
-    case 0x5409: /* TIOCGPGRP */
-        if (!arg) { errno = EFAULT; return -1; }
-        *(pid_t *)arg = getpgrp();
-        return 0;
-    case 0x540A: /* TIOCSPGRP */
-        return 0;
-    case 0x540E: /* TIOCNOTTY */
+    case TIOCNOTTY:
         return 0;
     default:
         errno = ENOTTY;

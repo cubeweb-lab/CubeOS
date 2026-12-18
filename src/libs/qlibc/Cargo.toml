@@ -3,14 +3,21 @@ name = "qlibc"
 version = "0.1.0"
 edition = "2021"
 authors = ["CubeDev"]
-description = "qvkap POSIX-oriented C library subset (qlibc) for CubeOS (#![no_std])"
+description = "qvkap's POSIX-oriented C library subset (qlibc) for CubeOS (#![no_std])"
+license = "GPL-3.0-only"
+repository = "https://github.com/cubeweb-lab/CubeOS"
+homepage = "https://github.com/cubeweb-lab/CubeOS"
+documentation = "https://docs.rs/qlibc"
+readme = "README.md"
+keywords = ["cubeos", "libc", "posix", "no-std"]
+categories = ["no-std", "os"]
 
 [features]
 standalone = []
 
 [dependencies]
-cube_syscall = { path = "../cube_syscall" }
-libm = { path = "../libm" }
+cube_syscall = { version = "0.1.0", path = "../cube_syscall" }
+libm = { version = "0.1.0", path = "../libm" }
 
 [lib]
 crate-type = ["rlib"]
