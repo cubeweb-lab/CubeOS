@@ -253,6 +253,31 @@ The `.drvmeta` section is a 128-byte `repr(C)` record: `magic` (`"CUBEDRV\0"`), 
 
 `SYS_DRIVER_COUNT` returns the number of registered drivers. `SYS_DRIVER_INFO` writes a 48-byte record (`name[32]`, `pid: u64`, `abi: u32`, `flags: u32`, little-endian) into the supplied buffer and returns `0`, or `u64::MAX` when the index is invalid. `SparkD` uses these calls to report loaded modules at boot.
 
+## `ioctl` (qlibc C sysroot)
+
+`ioctl` is not a kernel syscall in CubeOS. It is implemented in the `qlibc` C
+sysroot (`src/libs/qlibc/sysroot/posix_ext.c`) and declared in
+`src/libs/qlibc/include/sys/ioctl.h`; unsupported requests fail with
+`ENOTTY`.
+
+| Request | Value | Behaviour |
+|---|---:|---|
+| `TCGETS` | `0x5401` | Fills a `struct termios` with default canonical/echo flags |
+| `TCSETS`, `TCSETSW`, `TCSETSF` | `0x5402`–`0x5404` | Accepts the `struct termios` argument and returns `0` |
+| `TCSBRK` | `0x5409` | Drains the terminal (`tcdrain`) and returns `0` |
+| `TCXONC`, `TCFLSH` | `0x540A`, `0x540B` | Accepts the flow/flush action and returns `0` |
+| `TIOCSCTTY`, `TIOCSPGRP` | `0x540E`, `0x5410` | Returns `0` |
+| `TIOCGPGRP` | `0x540F` | Stores `getpgrp()` in the pointed `pid_t` |
+| `TIOCGWINSZ` | `0x5413` | Returns an `80x25` terminal size |
+| `TIOCSWINSZ` | `0x5414` | Returns `0` |
+| `FIONREAD` / `TIOCINQ` | `0x541B` | Stores `0` pending input bytes |
+| `FIONBIO` | `0x5421` | Toggles `O_NONBLOCK` through `fcntl(fd, F_SETFL, ...)` |
+| `TIOCNOTTY` | `0x5422` | Returns `0` |
+
+A negative descriptor fails with `EBADF`. Requests that write through the
+argument pointer (`TIOCGPGRP`, `TIOCGWINSZ`, `FIONREAD`, `FIONBIO`) fail with
+`EFAULT` when it is null.
+
 ## Not implemented
 
 The user-space constants also declare `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`, but there is no `lseek` syscall and file offsets cannot be changed explicitly. The only seek behavior is the automatic offset advance performed by `SYS_READ` and `SYS_WRITE`.
