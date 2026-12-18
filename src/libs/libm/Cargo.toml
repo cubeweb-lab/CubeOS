@@ -1,9 +1,16 @@
 [package]
-name = "libm"
+name = "cube_libm"
 version = "0.1.0"
 edition = "2021"
 authors = ["CubeDev"]
 description = "Freestanding no_std mathematical library for CubeOS"
+license = "GPL-3.0-only"
+repository = "https://github.com/cubeweb-lab/CubeOS"
+homepage = "https://github.com/cubeweb-lab/CubeOS"
+documentation = "https://docs.rs/cube_libm"
+readme = "README.md"
+keywords = ["cubeos", "libm", "math", "no-std"]
+categories = ["no-std", "mathematics"]
 
 [dependencies]
 

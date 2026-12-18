@@ -17,7 +17,7 @@ standalone = []
 
 [dependencies]
 cube_syscall = { version = "0.1.0", path = "../cube_syscall" }
-libm = { version = "0.1.0", path = "../libm" }
+libm = { package = "cube_libm", version = "0.1.0", path = "../libm" }
 
 [lib]
 crate-type = ["rlib"]
