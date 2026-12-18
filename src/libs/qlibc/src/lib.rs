@@ -5,6 +5,7 @@
 #![no_std]
 #![allow(static_mut_refs)]
 
+pub mod coro;
 pub mod ctype;
 pub mod errno;
 pub mod fcntl;

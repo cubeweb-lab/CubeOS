@@ -13,7 +13,7 @@ pub struct ProgramBuf(pub [u8; MAX_PROGRAM_SIZE]);
 pub static mut PROGRAM_BUF: ProgramBuf = ProgramBuf([0; MAX_PROGRAM_SIZE]);
 const KERNEL_STACK_PAGES: usize = 16;
 const USER_STACK_TOP: u64 = USER_LIMIT - 0x10000;   // 0x7FFF_FFFF_0000
-const USER_STACK_PAGES: u64 = 4;
+const USER_STACK_PAGES: u64 = 16;
 
 pub fn exec_user(
     fs: &FSManager,
@@ -30,7 +30,7 @@ pub fn exec_user(
         let mut aspace = AddressSpace::new()?;
         crate::serial::send_string("[LOADER] AddressSpace created\n");
 
-        match spawn_program(&mut aspace, &PROGRAM_BUF.0[..size], path, qos) {
+        match spawn_program_args(&mut aspace, &PROGRAM_BUF.0[..size], path, qos, &[path.as_bytes()], None) {
             Some(pid) => Some(pid),
             None => {
                 crate::vmm::destroy_pml4(aspace.pml4_phys());
@@ -42,6 +42,63 @@ pub fn exec_user(
 
 // Ownership of `aspace` passes to the task only on success; the caller frees it otherwise.
 pub(crate) fn spawn_program(aspace: &mut AddressSpace, image: &[u8], path: &str, qos: Qos) -> Option<u64> {
+    spawn_program_args(aspace, image, path, qos, &[path.as_bytes()], None)
+}
+
+fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]]) -> Option<u64> {
+    let count = args.len().min(32);
+    if count == 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    for arg in args.iter().take(count) {
+        total = total.checked_add(arg.len() + 1)?;
+    }
+    let top = USER_STACK_TOP as usize;
+    if total + (count + 3) * 8 + 64 >= (USER_STACK_PAGES as usize) * 4096 {
+        return None;
+    }
+    let str_start = (top - total) & !7usize;
+    let mut cursor = str_start;
+    let mut ptrs = [0usize; 32];
+    for (i, arg) in args.iter().take(count).enumerate() {
+        ptrs[i] = cursor;
+        if !aspace.write_user_bytes(cursor as u64, arg) {
+            return None;
+        }
+        cursor += arg.len();
+        if !aspace.write_user_bytes(cursor as u64, &[0]) {
+            return None;
+        }
+        cursor += 1;
+    }
+    let rsp = (str_start - (count + 3) * 8) & !15usize;
+    if !aspace.write_user_bytes(rsp as u64, &(count as u64).to_le_bytes()) {
+        return None;
+    }
+    for i in 0..count {
+        if !aspace.write_user_bytes((rsp + 8 + i * 8) as u64, &(ptrs[i] as u64).to_le_bytes()) {
+            return None;
+        }
+    }
+    // завершающий ноль для argv и пустой envp
+    if !aspace.write_user_bytes((rsp + 8 + count * 8) as u64, &0u64.to_le_bytes()) {
+        return None;
+    }
+    if !aspace.write_user_bytes((rsp + 8 + (count + 1) * 8) as u64, &0u64.to_le_bytes()) {
+        return None;
+    }
+    Some(rsp as u64)
+}
+
+pub(crate) fn spawn_program_args(
+    aspace: &mut AddressSpace,
+    image: &[u8],
+    path: &str,
+    qos: Qos,
+    args: &[&[u8]],
+    inherit_from: Option<usize>,
+) -> Option<u64> {
     let program = crate::elf::load_elf(image, aspace)?;
     crate::serial::send_string("[LOADER] ELF mapped at 0x");
     let mut hb = [0u8; 16];
@@ -60,6 +117,16 @@ pub(crate) fn spawn_program(aspace: &mut AddressSpace, image: &[u8], path: &str,
         }
     }
     crate::serial::send_string("[LOADER] User stack mapped\n");
+
+    let default_args = [path.as_bytes()];
+    let argv = if args.is_empty() { &default_args[..] } else { args };
+    let user_rsp = match setup_argv(aspace, argv) {
+        Some(rsp) => rsp,
+        None => {
+            crate::serial::send_string("[LOADER] Failed to build argv\n");
+            return None;
+        }
+    };
 
     let mut frames = [None; KERNEL_STACK_PAGES];
     let mut base = 0u64;
@@ -91,7 +158,7 @@ pub(crate) fn spawn_program(aspace: &mut AddressSpace, image: &[u8], path: &str,
     let pid = sched::spawn_user(
         aspace.pml4_phys(),
         program.entry_point,
-        USER_STACK_TOP - 16,
+        user_rsp,
         kernel_stack_base,
         KERNEL_STACK_PAGES,
         qos,
@@ -101,6 +168,8 @@ pub(crate) fn spawn_program(aspace: &mut AddressSpace, image: &[u8], path: &str,
         for frame in frames.iter().flatten() {
             crate::memory::deallocate_frame(*frame);
         }
+    } else if let Some(pid) = pid {
+        crate::syscall::init_task_fds_for_pid(pid, inherit_from);
     }
     pid
 }

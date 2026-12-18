@@ -276,6 +276,27 @@ impl AddressSpace {
         self.pml4.start_address().as_u64()
     }
 
+    /// пишет байты в уже отображённую пользовательскую память
+    pub fn write_user_bytes(&self, virt: u64, data: &[u8]) -> bool {
+        let mut done = 0usize;
+        while done < data.len() {
+            let va = virt + done as u64;
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va & !0xFFF));
+            let frame = match self.mapper().translate_page(page) {
+                Ok(frame) => frame,
+                Err(_) => return false,
+            };
+            let offset = (va & 0xFFF) as usize;
+            let chunk = (4096 - offset).min(data.len() - done);
+            let dst = (PHYS_MAP_BASE + frame.start_address().as_u64() + offset as u64) as *mut u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(done), dst, chunk);
+            }
+            done += chunk;
+        }
+        true
+    }
+
     fn mapper(&self) -> OffsetPageTable<'static> {
         unsafe { OffsetPageTable::new(&mut *table_ptr(self.pml4), VirtAddr::new(PHYS_MAP_BASE)) }
     }

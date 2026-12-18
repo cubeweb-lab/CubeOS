@@ -134,6 +134,7 @@ extern "C" fn user_entry_trampoline() -> ! {
         "push 0x202",
         "push 0x1B",
         "push rdx",
+        "xor eax, eax",
         "iretq",
 
         user_rsp = sym USER_RSP_GLOBAL,
@@ -141,22 +142,39 @@ extern "C" fn user_entry_trampoline() -> ! {
     );
 }
 
-// Runs from another task's tick: the zombie may still be the one executing exit_current.
+unsafe fn free_task_slot(i: usize) {
+    let t = &mut RQ.tasks[i];
+    if t.is_user() && t.cr3 != KERNEL_CR3 {
+        crate::vmm::destroy_pml4(t.cr3);
+    }
+    for p in 0..t.stack_pages {
+        let virt = t.stack_base + (p as u64) * 4096;
+        crate::memory::deallocate_frame(crate::memory::virt_to_frame(virt));
+    }
+    *t = Task::free();
+    RQ.count = RQ.count.saturating_sub(1);
+}
+
+// вызывается из тика другой задачи: зомби может ещё выполняться в exit_current
+// зомби с живым родителем ждут, пока его не заберёт waitpid
 fn reap_zombies(cur: usize) {
     unsafe {
         for i in 0..MAX_TASKS {
             if i == cur || RQ.tasks[i].state != State::Zombie { continue; }
-            let t = &mut RQ.tasks[i];
-            if t.is_user() {
-                crate::vmm::destroy_pml4(t.cr3);
+            let ppid = RQ.tasks[i].ppid;
+            let mut parent_alive = false;
+            if ppid != 0 {
+                for j in 0..MAX_TASKS {
+                    if j != i && RQ.tasks[j].state != State::Free && RQ.tasks[j].pid == ppid {
+                        parent_alive = true;
+                        break;
+                    }
+                }
             }
-            for p in 0..t.stack_pages {
-                let virt = t.stack_base + (p as u64) * 4096;
-                crate::memory::deallocate_frame(crate::memory::virt_to_frame(virt));
-            }
-            *t = Task::free();
-            RQ.count -= 1;
-            crate::serial::send_string("[SCHED] zombie task reaped\n");        }
+            if parent_alive { continue; }
+            free_task_slot(i);
+            crate::serial::send_string("[SCHED] zombie task reaped\n");
+        }
     }
 }
 
@@ -211,6 +229,7 @@ pub fn exit_current() -> ! {
 pub fn exit_current_with_code(code: i32) -> ! {
     unsafe {
         let cur = CURRENT.load(Ordering::Relaxed);
+        crate::syscall::close_task_fds(cur);
         RQ.tasks[cur].exit_code = code;
         RQ.tasks[cur].state = State::Zombie;
         RQ.tasks[cur].quantum = 0;
@@ -225,6 +244,21 @@ pub fn task_state(pid: u64) -> State {
         }
     }
     State::Zombie
+}
+
+pub fn current_slot() -> usize {
+    CURRENT.load(Ordering::Relaxed)
+}
+
+pub fn pid_to_slot(pid: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if RQ.tasks[i].pid == pid && RQ.tasks[i].state != State::Free {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 pub fn current_pid() -> u64 {
@@ -266,7 +300,7 @@ pub fn wait_pid(target_pid: i64, status_ptr: *mut i32, options: u64) -> i64 {
                     if !status_ptr.is_null() {
                         *status_ptr = (t.exit_code & 0xFF) << 8;
                     }
-                    *t = Task::free();
+                    free_task_slot(i);
                     return child_pid;
                 }
             }
