@@ -35,7 +35,6 @@ impl Qos {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct Task {
     pub rsp: u64,
     pub state: State,
@@ -47,13 +46,21 @@ pub struct Task {
     pub ticks_waited: u32,
     pub stack_base: u64,
     pub stack_pages: usize,
-    /// Физ. адрес PML4 для этого процесса (CR3).
-    /// 0 = kernel task (не переключаем CR3).
+
+    /// PML4 для этого процесса. 0 = kernel task (identity, KERNEL_CR3).
+    /// Владелец AddressSpace: при reap зомби-задачи освобождается через vmm::destroy_pml4(cr3).
     pub cr3: u64,
-    /// Вершина user-стека (для iretq при fork/exec).
     pub user_rsp: u64,
-    /// Точка входа user (для fork/exec).
     pub user_rip: u64,
+    /// Идентификатор родительского процесса (PPID) и код завершения
+    /// Редактировал: CubeDev
+    pub ppid: u64,
+    pub exit_code: i32,
+    /// Битовая маска ожидающих и заблокированных сигналов POSIX (1..31)
+    /// Редактировал: CubeDev
+    pub sig_pending: u64,
+    pub sig_mask: u64,
+    pub sig_handlers: [u64; 32],
     pub name: [u8; 16],
 }
 
@@ -64,6 +71,8 @@ impl Task {
             base_priority: 0, priority: 0, quantum: 0, ticks_waited: 0,
             stack_base: 0, stack_pages: 0,
             cr3: 0, user_rsp: 0, user_rip: 0,
+            ppid: 0, exit_code: 0,
+            sig_pending: 0, sig_mask: 0, sig_handlers: [0; 32],
             name: [0; 16],
         }
     }
@@ -73,6 +82,8 @@ impl Task {
     }
 
     pub fn is_user(&self) -> bool {
-        self.cr3 != 0
+        // у задач ядра нет пользовательской точки входа, по ней их и отличаем
+        self.cr3 != 0 && self.user_rip != 0
     }
 }
+

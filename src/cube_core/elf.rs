@@ -47,6 +47,9 @@ pub struct LoadedProgram {
     pub entry_point: u64,
     pub base_addr: u64,
     pub size: u64,
+    pub phoff: u64,
+    pub phentsize: u16,
+    pub phnum: u16,
 }
 
 fn read_phdr(data: &[u8], header: &Elf64Header, idx: usize) -> Option<Elf64Phdr> {
@@ -134,16 +137,13 @@ pub fn load_elf(data: &[u8], space: &mut AddressSpace) -> Option<LoadedProgram> 
         let mut page = first;
         while page < end {
             // Segments can share a page; reuse the frame an earlier segment already mapped.
-            let frame = match space.translate(page) {
-                Some(frame) => frame,
-                None => space.map_user_zeroed(page, writable)?,
-            };
+            let frame = space.map_user_zeroed(page, writable)?;
 
             let copy_start = page.max(phdr.p_vaddr);
             let copy_end = (page + PAGE_SIZE).min(file_end);
             if copy_start < copy_end {
                 let src = data.as_ptr().wrapping_add((phdr.p_offset + (copy_start - phdr.p_vaddr)) as usize);
-                let dst = (frame + (copy_start - page)) as *mut u8;
+                let dst = crate::memory::phys_to_virt(frame.start_address().as_u64() + (copy_start - page)) as *mut u8;
                 unsafe { core::ptr::copy_nonoverlapping(src, dst, (copy_end - copy_start) as usize) };
             }
             page += PAGE_SIZE;
@@ -156,6 +156,9 @@ pub fn load_elf(data: &[u8], space: &mut AddressSpace) -> Option<LoadedProgram> 
         entry_point: header.e_entry,
         base_addr,
         size: end_addr - base_addr,
+        phoff: header.e_phoff,
+        phentsize: header.e_phentsize,
+        phnum: header.e_phnum,
     })
 }
 

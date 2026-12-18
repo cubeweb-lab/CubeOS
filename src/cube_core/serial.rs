@@ -17,6 +17,17 @@ fn inb(port: u16) -> u8 {
     v
 }
 
+
+/// Пытается прочитать байт из COM1 без блокировки (бит DR в LSR = 0x3FD)
+/// Редактировал: CubeDev
+pub fn try_read_byte() -> Option<u8> {
+    if (inb(COM1 + 5) & 0x01) != 0 {
+        Some(inb(COM1))
+    } else {
+        None
+    }
+}
+
 /// Инициализация COM1 (вызывать один раз при старте)
 pub fn init() {
     outb(COM1 + 1, 0x00); // Отключаем прерывания

@@ -2,6 +2,15 @@
 name = "cube_syscall"
 version = "0.1.0"
 edition = "2021"
+authors = ["CubeDev"]
+description = "Raw syscall wrappers and ABI types for CubeOS user-space programs (#![no_std])"
+license = "GPL-3.0-only"
+repository = "https://github.com/cubeweb-lab/CubeOS"
+homepage = "https://github.com/cubeweb-lab/CubeOS"
+documentation = "https://docs.rs/cube_syscall"
+readme = "README.md"
+keywords = ["cubeos", "syscall", "no-std", "os", "kernel"]
+categories = ["no-std", "os"]
 
 [dependencies]
 
