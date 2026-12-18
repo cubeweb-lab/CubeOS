@@ -127,14 +127,15 @@ pub fn spawn_user(
 extern "C" fn user_entry_trampoline() -> ! {
     core::arch::naked_asm!(
         "mov rax, [rip + {user_rsp}]",
-        "mov rdx, [rip + {user_rip}]",
 
         "push 0x23",
         "push rax",
         "push 0x202",
         "push 0x1B",
-        "push rdx",
+        "push qword ptr [rip + {user_rip}]",
         "xor eax, eax",
+        // в Linux ABI rdx на входе это rtld_fini, для статики там ноль
+        "xor edx, edx",
         "iretq",
 
         user_rsp = sym USER_RSP_GLOBAL,
@@ -189,10 +190,24 @@ pub fn tick() {
         }
         if RQ.tasks[cur].quantum > 0 { return; }
 
-        let next = if let Some(n) = RQ.highest_ready() { n }
-        else if let Some(n) = RQ.idle_task() { n }
-        else { return; };
-        if next == cur { return; }
+        let next = match RQ.next_ready(cur) {
+            Some(n) => n,
+            None => {
+                // конкурентов нет, текущая задача продолжает работу
+                if RQ.tasks[cur].state == State::Running {
+                    RQ.tasks[cur].reset_quantum();
+                    return;
+                }
+                match RQ.idle_task() {
+                    Some(n) => n,
+                    None => return,
+                }
+            }
+        };
+        if next == cur {
+            RQ.tasks[cur].reset_quantum();
+            return;
+        }
 
         if RQ.tasks[cur].state == State::Running {
             RQ.tasks[cur].state = State::Ready;

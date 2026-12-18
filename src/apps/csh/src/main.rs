@@ -648,7 +648,7 @@ fn expand_dollar(shell: &mut Shell, raw: &[u8], i: usize, out: &mut Vec<u8>) -> 
             return pos + 1;
         }
         b'(' => {
-            let end = skip_paren(raw, pos + 1);
+            let end = skip_paren(raw, pos + 2);
             if end == raw.len() && (raw.is_empty() || raw[end - 1] != b')') {
                 out.push(b'$');
                 return pos;
@@ -1278,30 +1278,41 @@ fn cmd_cat(args: &[String]) -> i32 {
         let mut buf = [0u8; 512];
         loop {
             let n = sys::read(sys::STDIN, &mut buf);
-            if n <= 0 {
+            if n < 0 {
+                perror_cmd("cat", None, syscall_errno(n));
+                return 1;
+            }
+            if n == 0 {
                 break;
             }
             emit_fd(sys::STDOUT, &buf[..n as usize]);
         }
         return 0;
     }
+    let mut status = 0;
     for path in args {
         let fd = sys::open(path.as_bytes(), O_RDONLY);
         if fd < 0 {
             perror_cmd("cat", Some(path), syscall_errno(fd));
-            return 1;
+            status = 1;
+            continue;
         }
         let mut buf = [0u8; 512];
         loop {
             let n = sys::read(fd as usize, &mut buf);
-            if n <= 0 {
+            if n < 0 {
+                perror_cmd("cat", Some(path), syscall_errno(n));
+                status = 1;
+                break;
+            }
+            if n == 0 {
                 break;
             }
             emit_fd(sys::STDOUT, &buf[..n as usize]);
         }
         sys::close(fd as usize);
     }
-    0
+    status
 }
 
 fn cmd_touch(args: &[String]) -> i32 {
@@ -2056,6 +2067,30 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
     if pipeline.commands.is_empty() {
         return 0;
     }
+    // builtin в фоне нельзя выполнять в текущем процессе, иначе оболочка ждёт его
+    if pipeline.background && any_builtin(shell, &pipeline.commands) {
+        let label = pipeline
+            .commands
+            .iter()
+            .map(|c| c.words.join(" "))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let pid = sys::fork();
+        if pid < 0 {
+            perror_cmd("csh", None, syscall_errno(pid));
+            return 1;
+        }
+        if pid == 0 {
+            let status = if pipeline.commands.len() == 1 {
+                execute_command(shell, &pipeline.commands[0], false, None, None)
+            } else {
+                run_temp_pipeline(shell, &pipeline.commands, false)
+            };
+            sys::exit(status as usize);
+        }
+        shell.jobs.push(Job { pid: pid as i64, cmd: label, done: None });
+        return 0;
+    }
     if pipeline.commands.len() == 1 {
         return execute_command(shell, &pipeline.commands[0], pipeline.background, None, None);
     }
@@ -2111,6 +2146,9 @@ fn read_byte() -> Option<u8> {
         let n = sys::read(sys::STDIN, &mut b);
         if n == 1 {
             return Some(b[0]);
+        }
+        if n == 0 {
+            return None;
         }
         if n < 0 && n != -4 && n != -11 {
             return None;

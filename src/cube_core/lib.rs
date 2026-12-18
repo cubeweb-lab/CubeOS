@@ -213,7 +213,15 @@ pub extern "C" fn rust_main(magic: u32, info_addr: u32) -> ! {
     serial::send_string(" MB\n");
 
     // 8. PMM
-    memory::init(mb_info.memory_map);
+    // модуль с ram-диском и multiboot info лежат в обычной памяти, битовую
+    // карту ставим после них и сразу помечаем эти области занятыми
+    let info_end = info_addr as u64 + mb_info.total_size as u64;
+    let module_end = mb_info.module.map(|(_, end)| end as u64).unwrap_or(0);
+    memory::init(mb_info.memory_map, info_end.max(module_end));
+    memory::reserve_range(info_addr as u64, info_end);
+    if let Some((start, end)) = mb_info.module {
+        memory::reserve_range(start as u64, end as u64);
+    }
     serial::send_string("[INFO ] PMM: ");
     serial::send_string(write_num(&mut buf, memory::free_pages()));
     serial::send_string(" free pages (");
@@ -322,6 +330,8 @@ pub extern "C" fn rust_main(magic: u32, info_addr: u32) -> ! {
 
                     if let Some(cmd) = cmdline {
                         log_both("INFO", "Launching program from cmdline...");
+                        // не даём таймеру запустить задачу раньше, чем готовы её fd
+                        unsafe { asm!("cli"); }
                         match loader::exec_user(&fs, cmd, sched::Qos::Interactive) {
                             Some(pid) => {
                                 log_both("OK", "Program launched (user task)");
@@ -414,6 +424,6 @@ pub extern "C" fn kernel_main_loop() -> ! {
     }*/
 
     loop {
-        unsafe { core::arch::asm!("hlt") }
+        unsafe { core::arch::asm!("sti; hlt") }
     }
 }

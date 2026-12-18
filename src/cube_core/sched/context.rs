@@ -11,6 +11,10 @@ core::arch::global_asm!(
     push r15
     pushfq
     mov [rdi], rsp
+    test rdx, rdx
+    jz 1f
+    mov cr3, rdx
+    1:
     mov rsp, rsi
     popfq
     pop r15
@@ -19,10 +23,6 @@ core::arch::global_asm!(
     pop r12
     pop rbp
     pop rbx
-    test rdx, rdx
-    jz 1f
-    mov cr3, rdx
-    1:
     ret
     .size context_switch, . - context_switch
     "#

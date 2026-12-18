@@ -46,6 +46,23 @@ impl RunQueue {
         None
     }
 
+    /// Ищет готовую задачу с самым высоким приоритетом после `after`.
+    /// Обход по кругу не даёт одной задаче монополизировать свой приоритет.
+    pub fn next_ready(&self, after: usize) -> Option<usize> {
+        let mut best: Option<(u8, usize)> = None;
+        for off in 1..=MAX_TASKS {
+            let i = (after + off) % MAX_TASKS;
+            let task = &self.tasks[i];
+            if task.state != State::Ready {
+                continue;
+            }
+            if best.map_or(true, |(prio, _)| task.priority > prio) {
+                best = Some((task.priority, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
     pub fn set_ready_bit(&mut self, prio: u8) {
         self.bitmap |= 1u128 << prio;
     }

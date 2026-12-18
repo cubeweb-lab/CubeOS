@@ -64,6 +64,7 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const ENOTDIR: i64 = 20;
+const EISDIR:  i64 = 21;
 const ENOEXEC: i64 = 8;
 const EEXIST: i64 = 17;
 const ESPIPE: i64 = 29;
@@ -139,6 +140,7 @@ const DT_DIR: u8 = 4;
 static mut KERNEL_RSP: u64 = 0;
 static mut USER_RSP:   u64 = 0;
 static mut USER_RIP:   u64 = 0;
+static mut USER_R10:   u64 = 0;
 
 // Указатели кучи (brk) и анонимного mmap текущего процесса
 // Редактировал: CubeDev
@@ -168,6 +170,9 @@ const WRITE_LIMIT: usize = 4096;
 const MAX_WRITE_SLOTS: usize = 32;
 static mut WRITE_BUFS: [[u8; WRITE_LIMIT]; MAX_WRITE_SLOTS] = [[0; WRITE_LIMIT]; MAX_WRITE_SLOTS];
 static mut WRITE_REF: [u8; MAX_WRITE_SLOTS] = [0; MAX_WRITE_SLOTS];
+// позиция и длина общие для всех dup одного слота, как у обычного файла
+static mut WRITE_POS: [usize; MAX_WRITE_SLOTS] = [0; MAX_WRITE_SLOTS];
+static mut WRITE_SIZE: [usize; MAX_WRITE_SLOTS] = [0; MAX_WRITE_SLOTS];
 
 #[derive(Copy, Clone)]
 enum FdKind {
@@ -177,8 +182,8 @@ enum FdKind {
     File { path: [u8; MAX_PATH], path_len: usize, size: u32, offset: u32 },
     // pos — индекс следующей записи, которую вернёт getdents
     Dir  { path: [u8; MAX_PATH], path_len: usize, pos: usize },
-    // size — длина буфера, pos — текущая позиция записи
-    Write { path: [u8; MAX_PATH], path_len: usize, size: usize, pos: usize, slot: usize },
+    // size и pos хранятся отдельно по слоту, чтобы dup видел общую позицию
+    Write { path: [u8; MAX_PATH], path_len: usize, slot: usize },
     PipeRead(usize),
     PipeWrite(usize),
 }
@@ -236,6 +241,8 @@ fn alloc_write_slot() -> Option<usize> {
         for i in 0..MAX_WRITE_SLOTS {
             if WRITE_REF[i] == 0 {
                 WRITE_REF[i] = 1;
+                WRITE_POS[i] = 0;
+                WRITE_SIZE[i] = 0;
                 let bufs = &mut *core::ptr::addr_of_mut!(WRITE_BUFS);
                 for b in bufs[i].iter_mut() { *b = 0; }
                 return Some(i);
@@ -274,13 +281,14 @@ unsafe fn close_fd_in(table: *mut [Fd; MAX_FD], fd: usize) -> u64 {
     if fd >= MAX_FD { return err(EBADF); }
     let kind = (*table)[fd].kind;
     let result = match kind {
-        FdKind::Write { path, path_len, size, slot, .. } => {
+        FdKind::Write { path, path_len, slot, .. } => {
             let mut res = 0;
             if slot < MAX_WRITE_SLOTS {
                 WRITE_REF[slot] = WRITE_REF[slot].saturating_sub(1);
                 if WRITE_REF[slot] == 0 {
                     let bufs = &*core::ptr::addr_of!(WRITE_BUFS);
-                    let data = &bufs[slot][..size.min(WRITE_LIMIT)];
+                    let size = WRITE_SIZE[slot].min(WRITE_LIMIT);
+                    let data = &bufs[slot][..size];
                     if !fs::write_file(0, &path[..path_len], data) {
                         res = u64::MAX;
                     }
@@ -388,6 +396,7 @@ pub fn init_syscall(kernel_rsp: u64) {
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
         // сохранить user RSP/RIP и положить user RSP на стек ядра
+        "mov [rip + {user_r10}], r10",
         "mov [rip + {user_rsp}], rsp",
         "mov [rip + {user_rip}], rcx",
         "mov r10, rsp",
@@ -400,7 +409,8 @@ unsafe extern "C" fn syscall_entry() {
 
         // сохранить аргументы и caller-saved
         "push rdi", "push rsi", "push rdx",
-        "push r8", "push r9", "push r10",
+        "push r8", "push r9",
+        "push qword ptr [rip + {user_r10}]",
 
         // kernel DS/ES
         "push rax",
@@ -431,11 +441,15 @@ unsafe extern "C" fn syscall_entry() {
         "pop rdx", "pop rsi", "pop rdi",
         "pop r11",   // user RFLAGS
         "pop rcx",   // user RIP
-        "pop r10",   // user RSP
 
         // iretq-фрейм: SS, RSP, RFLAGS, CS, RIP
+        // user RSP лежит ниже на стеке, r10 трогать нельзя: компилятор
+        // считает его живым через syscall
+        "push r11",
         "push 0x23",
-        "push r10",
+        "mov r11, [rsp + 16]",
+        "push r11",
+        "mov r11, [rsp + 16]",
         "push r11",
         "push 0x1B",
         "push rcx",
@@ -443,6 +457,7 @@ unsafe extern "C" fn syscall_entry() {
 
         user_rsp   = sym USER_RSP,
         user_rip   = sym USER_RIP,
+        user_r10   = sym USER_R10,
         kernel_rsp = sym KERNEL_RSP,
         handler    = sym syscall_dispatch,
     );
@@ -557,7 +572,11 @@ unsafe fn open_for_write(flags: u64, input: &[u8]) -> u64 {
         }
     }
     let pos = if flags & O_APPEND != 0 { size } else { 0 };
-    (*table)[fd].kind = FdKind::Write { path: resolved.path, path_len: abs_len, size, pos, slot };
+    unsafe {
+        WRITE_POS[slot] = pos;
+        WRITE_SIZE[slot] = size;
+    }
+    (*table)[fd].kind = FdKind::Write { path: resolved.path, path_len: abs_len, slot };
     fd as u64
 }
 
@@ -565,19 +584,21 @@ unsafe fn open_for_write(flags: u64, input: &[u8]) -> u64 {
 unsafe fn write_file_fd(fd: usize, ptr: u64, len: u64) -> u64 {
     if fd >= MAX_FD || len == 0 || !user_range_ok(ptr, len as usize) { return u64::MAX; }
     let table = current_fds();
-    let (pos, size, slot) = match (*table)[fd].kind {
-        FdKind::Write { pos, size, slot, .. } => (pos, size, slot),
+    let slot = match (*table)[fd].kind {
+        FdKind::Write { slot, .. } => slot,
         _ => return u64::MAX,
     };
+    if slot >= MAX_WRITE_SLOTS { return u64::MAX; }
+    let (pos, size) = unsafe { (WRITE_POS[slot], WRITE_SIZE[slot]) };
     let n = len as usize;
-    if pos + n > WRITE_LIMIT || slot >= MAX_WRITE_SLOTS { return u64::MAX; }
+    if pos + n > WRITE_LIMIT { return u64::MAX; }
     let src = core::slice::from_raw_parts(ptr as *const u8, n);
     let write_bufs = &mut *core::ptr::addr_of_mut!(WRITE_BUFS);
     write_bufs[slot][pos..pos + n].copy_from_slice(src);
     let new_pos = pos + n;
-    if let FdKind::Write { ref mut pos, ref mut size, .. } = (*table)[fd].kind {
-        *pos = new_pos;
-        *size = (*size).max(new_pos);
+    if let FdKind::Write { .. } = (*table)[fd].kind {
+        WRITE_POS[slot] = new_pos;
+        WRITE_SIZE[slot] = size.max(new_pos);
     }
     n as u64
 }
@@ -737,7 +758,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                             None => err(ENOENT),
                         }
                     }
-                    FdKind::Dir { .. } => 0,
+                    FdKind::Dir { .. } => err(EISDIR),
                     FdKind::PipeRead(pid) => {
                         if pid >= MAX_PIPES { return err(EBADF); }
                         loop {
@@ -893,8 +914,13 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 };
                 if resolved.is_dir == 0 { return err(ENOTDIR); }
                 CWD_CLUSTER = resolved.cluster;
-                CWD_PATH = resolved.path;
-                CWD_PATH_LEN = resolved.path_len as usize;
+                let len = resolved.path_len as usize;
+                // храним путь с ведущим слешем, getcwd должен возвращать абсолютный
+                CWD_PATH[0] = b'/';
+                for i in 0..len {
+                    CWD_PATH[i + 1] = resolved.path[i];
+                }
+                CWD_PATH_LEN = len + 1;
                 0
             }
         }
@@ -1110,10 +1136,14 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                         st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
                         st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
                     },
-                    FdKind::Write { size, .. } => KernelStat {
-                        st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
-                        st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
-                        st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                    FdKind::Write { slot, .. } => {
+                        let size = if slot < MAX_WRITE_SLOTS { unsafe { WRITE_SIZE[slot] } } else { 0 } as u64;
+                        KernelStat {
+                            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+                            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0,
+                            st_size: size,
+                            st_blksize: 4096, st_blocks: (size + 511) / 512, st_atime: 0, st_mtime: 0, st_ctime: 0,
+                        }
                     },
                     FdKind::PipeRead(pid) | FdKind::PipeWrite(pid) => KernelStat {
                         st_dev: 0, st_ino: pid as u64, st_mode: 0o010600,

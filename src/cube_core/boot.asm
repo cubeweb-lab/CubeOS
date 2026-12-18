@@ -71,8 +71,14 @@ start:
     mov cr3, eax
 
     mov eax, cr4
-    or eax, 0x20      ; PAE
+    or eax, 0x620     ; PAE | OSFXSR | OSXMMEXCPT
     mov cr4, eax
+
+    ; без этого SSE-инструкции в пользовательских программах дают #UD
+    mov eax, cr0
+    and eax, ~(1 << 2) ; сбросить EM
+    or eax, (1 << 1)   ; выставить MP
+    mov cr0, eax
 
     ; Включаем Long Mode
     mov ecx, 0xC0000080

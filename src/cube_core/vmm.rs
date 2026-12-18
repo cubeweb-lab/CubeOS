@@ -202,6 +202,38 @@ pub fn extend_direct_map(max_phys: u64) {
     }
 }
 
+/// Промежуточные таблицы для пользовательской памяти должны разрешать запись
+/// и доступ из ring 3, иначе запрет на верхнем уровне перекроет флаги PTE.
+fn ensure_user_parents_writable(pml4: PhysFrame<Size4KiB>, virt: u64) {
+    let idx4 = ((virt >> 39) & 0x1FF) as usize;
+    let idx3 = ((virt >> 30) & 0x1FF) as usize;
+    let idx2 = ((virt >> 21) & 0x1FF) as usize;
+    let need = PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    let mut e4 = read_entry(pml4, idx4);
+    if !e4.flags().contains(PageTableFlags::PRESENT) {
+        return;
+    }
+    let Ok(f3) = e4.frame() else { return };
+    e4.set_flags(e4.flags() | need);
+    write_entry(pml4, idx4, e4);
+
+    let mut e3 = read_entry(f3, idx3);
+    if !e3.flags().contains(PageTableFlags::PRESENT) {
+        return;
+    }
+    let Ok(f2) = e3.frame() else { return };
+    e3.set_flags(e3.flags() | need);
+    write_entry(f3, idx3, e3);
+
+    let mut e2 = read_entry(f2, idx2);
+    if !e2.flags().contains(PageTableFlags::PRESENT) || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return;
+    }
+    e2.set_flags(e2.flags() | need);
+    write_entry(f2, idx2, e2);
+}
+
 fn kernel_pml4() -> PhysFrame<Size4KiB> {
     memory::frame_containing(KERNEL_PML4.load(Ordering::Relaxed))
 }
@@ -316,13 +348,17 @@ impl AddressSpace {
         let mut mapper = self.mapper();
         if let Ok(frame) = mapper.translate_page(page) {
             unsafe { mapper.update_flags(page, flags) }.ok()?.flush();
+            ensure_user_parents_writable(self.pml4, virt);
+            x86_64::instructions::tlb::flush(VirtAddr::new(virt));
             return Some(frame);
         }
 
         let frame = memory::allocate_frame()?;
         match unsafe { mapper.map_to(page, frame, flags, &mut memory::BitmapFrameAllocator) } {
             Ok(flush) => {
+                ensure_user_parents_writable(self.pml4, virt);
                 flush.flush();
+                x86_64::instructions::tlb::flush(VirtAddr::new(virt));
                 Some(frame)
             }
             Err(_) => {

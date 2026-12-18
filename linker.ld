@@ -10,7 +10,8 @@ SECTIONS {
     .program_buf ALIGN(4K) : { KEEP(*(.program_buf)) }
     .kernel_stack ALIGN(4K) : { KEEP(*(.kernel_stack)) }
     . = ALIGN(4K);
-    . += 0x40000;
+    /* стек загрузчика остаётся ниже user base 0x400000 */
+    . += 0x20000;
     _kernel_end = .;
     _stack_top = _kernel_end;
 }

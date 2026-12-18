@@ -45,7 +45,7 @@ pub(crate) fn spawn_program(aspace: &mut AddressSpace, image: &[u8], path: &str,
     spawn_program_args(aspace, image, path, qos, &[path.as_bytes()], None)
 }
 
-fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]]) -> Option<u64> {
+fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]], aux: &[(u64, u64)]) -> Option<u64> {
     let count = args.len().min(32);
     if count == 0 {
         return None;
@@ -55,7 +55,8 @@ fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]]) -> Option<u64> {
         total = total.checked_add(arg.len() + 1)?;
     }
     let top = USER_STACK_TOP as usize;
-    if total + (count + 3) * 8 + 64 >= (USER_STACK_PAGES as usize) * 4096 {
+    let words = count + aux.len() * 2 + 5;
+    if total + words * 8 + 64 >= (USER_STACK_PAGES as usize) * 4096 {
         return None;
     }
     let str_start = (top - total) & !7usize;
@@ -72,7 +73,7 @@ fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]]) -> Option<u64> {
         }
         cursor += 1;
     }
-    let rsp = (str_start - (count + 3) * 8) & !15usize;
+    let rsp = (str_start - words * 8) & !15usize;
     if !aspace.write_user_bytes(rsp as u64, &(count as u64).to_le_bytes()) {
         return None;
     }
@@ -86,6 +87,23 @@ fn setup_argv(aspace: &mut AddressSpace, args: &[&[u8]]) -> Option<u64> {
         return None;
     }
     if !aspace.write_user_bytes((rsp + 8 + (count + 1) * 8) as u64, &0u64.to_le_bytes()) {
+        return None;
+    }
+    let mut off = rsp + 8 + (count + 2) * 8;
+    for &(kind, value) in aux {
+        if !aspace.write_user_bytes(off as u64, &kind.to_le_bytes()) {
+            return None;
+        }
+        if !aspace.write_user_bytes((off + 8) as u64, &value.to_le_bytes()) {
+            return None;
+        }
+        off += 16;
+    }
+    // AT_NULL закрывает auxv, иначе libc читает стек до неотображённой страницы
+    if !aspace.write_user_bytes(off as u64, &0u64.to_le_bytes()) {
+        return None;
+    }
+    if !aspace.write_user_bytes((off + 8) as u64, &0u64.to_le_bytes()) {
         return None;
     }
     Some(rsp as u64)
@@ -120,7 +138,22 @@ pub(crate) fn spawn_program_args(
 
     let default_args = [path.as_bytes()];
     let argv = if args.is_empty() { &default_args[..] } else { args };
-    let user_rsp = match setup_argv(aspace, argv) {
+    // Linux ABI: auxv нужен glibc и busybox, иначе старт читает мусор
+    let aux = [
+        (6u64, 4096u64),
+        (3, program.base_addr + program.phoff),
+        (4, program.phentsize as u64),
+        (5, program.phnum as u64),
+        (7, 0),
+        (8, 0),
+        (9, program.entry_point),
+        (11, 0),
+        (12, 0),
+        (13, 0),
+        (14, 0),
+        (23, 0),
+    ];
+    let user_rsp = match setup_argv(aspace, argv, &aux) {
         Some(rsp) => rsp,
         None => {
             crate::serial::send_string("[LOADER] Failed to build argv\n");
