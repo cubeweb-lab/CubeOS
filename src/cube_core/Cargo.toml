@@ -16,4 +16,4 @@ x86_64 = { version = "0.15.2", default-features = false, features = ["instructio
 ext4_rs = { path = "../../vendor/ext4_rs" }
 # Математическая библиотека libm (no_std)
 # Редактировал: CubeDev
-libm = { path = "../libs/libm" }
+libm = { package = "cube_libm", path = "../libs/libm" }

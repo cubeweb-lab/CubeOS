@@ -13,7 +13,8 @@ It is usable in two ways:
   `stdio_fmt.c`, `posix_ext.c`) for freestanding Ring 3 programs.
 
 The crate depends on [`cube_syscall`](https://crates.io/crates/cube_syscall)
-for the CubeOS syscall ABI and re-exports the local `libm` crate.
+for the CubeOS syscall ABI and re-exports [`cube_libm`](https://crates.io/crates/cube_libm)
+under the local dependency name `libm`.
 
 ## C sysroot and `ioctl`
 
@@ -41,8 +42,9 @@ the process through `cube_syscall::exit(134)`.
 
 ## Status
 
-`qlibc` is part of the CubeOS source tree. Setting up a crates.io release
-requires approval from the library's author, [@qvkap](https://github.com/qvkap).
+`qlibc` is part of the CubeOS source tree. It is prepared for publication
+together with `cube_syscall` and `cube_libm`; those crates must be uploaded
+first because they are its dependencies.
 
 ## License
 
