@@ -161,30 +161,11 @@ pub(crate) fn spawn_program_args(
         }
     };
 
-    let mut frames = [None; KERNEL_STACK_PAGES];
-    let mut base = 0u64;
-    for (index, slot) in frames.iter_mut().enumerate() {
-        let frame = match crate::memory::allocate_frame() {
-            Some(frame) => frame,
-            None => {
-                for taken in frames.iter().flatten() {
-                    crate::memory::deallocate_frame(*taken);
-                }
-                return None;
-            }
-        };
-        let addr = frame.start_address().as_u64();
-        if index == 0 {
-            base = addr;
-        } else if addr != base + (index as u64) * 4096 {
-            crate::memory::deallocate_frame(frame);
-            for taken in frames.iter().flatten() {
-                crate::memory::deallocate_frame(*taken);
-            }
-            return None;
-        }
-        *slot = Some(frame);
-    }
+    let base_frame = match crate::memory::allocate_contiguous_frames(KERNEL_STACK_PAGES) {
+        Some(frame) => frame,
+        None => return None,
+    };
+    let base = base_frame.start_address().as_u64();
     let kernel_stack_base = crate::memory::phys_to_virt(base);
 
     let name = path.rsplit('/').next().unwrap_or("user");
@@ -198,8 +179,9 @@ pub(crate) fn spawn_program_args(
         name.as_bytes(),
     );
     if pid.is_none() {
-        for frame in frames.iter().flatten() {
-            crate::memory::deallocate_frame(*frame);
+        for index in 0..KERNEL_STACK_PAGES {
+            let frame = crate::memory::frame_containing(base + (index as u64) * 4096);
+            crate::memory::deallocate_frame(frame);
         }
     } else if let Some(pid) = pid {
         crate::syscall::init_task_fds_for_pid(pid, inherit_from);

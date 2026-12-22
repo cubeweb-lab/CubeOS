@@ -111,6 +111,10 @@ pub fn unlink(path: &[u8]) -> isize {
     syscall2(SYS_UNLINK, path.as_ptr() as usize, path.len()) as isize
 }
 
+pub fn rmdir(path: &[u8]) -> isize {
+    syscall2(SYS_RMDIR, path.as_ptr() as usize, path.len()) as isize
+}
+
 /// Структура метаданных файла для stat/fstat
 /// Редактировал: CubeDev
 #[repr(C)]

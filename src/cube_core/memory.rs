@@ -249,6 +249,43 @@ unsafe fn allocate_frame_locked() -> Option<PhysFrame<Size4KiB>> {
     None
 }
 
+/// выделяет непрерывный блок физических страниц под стек ядра
+pub fn allocate_contiguous_frames(count: usize) -> Option<PhysFrame<Size4KiB>> {
+    if count == 0 {
+        return None;
+    }
+    let _guard = PMM_LOCK.lock();
+    unsafe {
+        let total = BITMAP_WORDS * 64;
+        let limit = total.min((MAPPED_LIMIT / PAGE_SIZE as u64) as usize);
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for page in 0..limit {
+            let (word, bit) = page_bit(page);
+            if *BITMAP.add(word) & bit != 0 {
+                if run_len == 0 {
+                    run_start = page;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for p in run_start..run_start + count {
+                        let (w, b) = page_bit(p);
+                        *BITMAP.add(w) &= !b;
+                        let phys = p as u64 * PAGE_SIZE as u64;
+                        ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, PAGE_SIZE);
+                    }
+                    FREE_PAGES = FREE_PAGES.saturating_sub(count);
+                    let phys = run_start as u64 * PAGE_SIZE as u64;
+                    return Some(PhysFrame::containing_address(PhysAddr::new(phys)));
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
+    }
+}
+
 /// Zero-sized adapter so `x86_64`'s paging `Mapper` can pull frames from the bitmap PMM.
 pub struct BitmapFrameAllocator;
 
