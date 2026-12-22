@@ -14,6 +14,9 @@ KERNEL      := kernel.elf
 ISO         := cubeos.iso
 HDD         := cubeos.img
 CSH         := target/apps/$(TARGET)/release/csh
+COREUTILS_DIR := src/apps/coreutils
+COREUTILS_BINS := echo printf pwd ls cat touch mkdir rm cp mv env which sqrt clear sleep version cubefetch
+COREUTILS   := $(addprefix target/apps/$(TARGET)/release/,$(COREUTILS_BINS))
 SPARKD      := target/apps/$(TARGET)/release/sparkd
 GFXDEMO     := target/apps/$(TARGET)/release/gfxdemo
 KERNEL_LIB  := target/$(TARGET)/release/libcube_core.a
@@ -38,13 +41,18 @@ INFO_OUT      := ::/system/info/
 
 QEMU_FLAGS  := -m 256M -serial stdio -no-reboot -no-shutdown
 
-.PHONY: all kernel csh sparkd gfxdemo demo-drv system-image iso hdd hdd-grub test run run-hdd clean FORCE
+.PHONY: all kernel csh coreutils sparkd gfxdemo demo-drv system-image iso hdd hdd-grub test run run-hdd clean FORCE
 
-all: kernel csh
+all: kernel csh coreutils
 
 kernel: $(KERNEL)
 
 csh: $(CSH)
+
+coreutils: FORCE
+	cd $(COREUTILS_DIR) && RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -C code-model=large" \
+		$(CARGO) build -Z build-std=core,alloc,compiler_builtins \
+		--target $(TARGET) --release --bins --target-dir ../../../target/apps
 
 sparkd: $(SPARKD)
 
@@ -52,11 +60,12 @@ demo-drv: $(DEMO_DRV)
 
 iso: $(ISO)
 
-system-image: $(KERNEL) $(CSH) $(SPARKD) $(GFXDEMO) $(DEMO_DRV) config/boot.cfg config/startup.cfg
+system-image: $(KERNEL) $(CSH) coreutils $(SPARKD) $(GFXDEMO) $(DEMO_DRV) config/boot.cfg config/startup.cfg
 	rm -rf $(SYSTEM_STAGE)
 	mkdir -p $(SYSTEM_STAGE)/system/kernel $(SYSTEM_STAGE)/system/config $(SYSTEM_STAGE)/system/info $(SYSTEM_STAGE)/system/drivers $(SYSTEM_STAGE)/bin $(SYSTEM_STAGE)/home $(SYSTEM_STAGE)/tmp $(SYSTEM_STAGE)/etc
 	cp $(KERNEL) $(SYSTEM_STAGE)/system/kernel/cubecore_1-0-0-dev.elf
 	cp $(CSH) $(SYSTEM_STAGE)/bin/csh
+	for b in $(COREUTILS_BINS); do cp target/apps/$(TARGET)/release/$$b $(SYSTEM_STAGE)/bin/$$b; done
 	cp $(SPARKD) $(SYSTEM_STAGE)/bin/sparkd
 	cp busybox/busybox $(SYSTEM_STAGE)/bin/busybox
 	cp $(GFXDEMO) $(SYSTEM_STAGE)/bin/gfxdemo
