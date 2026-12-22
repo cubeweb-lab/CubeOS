@@ -45,6 +45,7 @@ pub const SYS_FB_MAP:        u64 = 101;
 pub const SYS_LOAD_DRIVER:   u64 = 102;
 pub const SYS_DRIVER_COUNT:  u64 = 103;
 pub const SYS_DRIVER_INFO:   u64 = 104;
+pub const SYS_RMDIR:         u64 = 105;
 pub const SYS_GETPPID:       u64 = 110;
 pub const SYS_FUTEX:         u64 = 202;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
@@ -70,6 +71,7 @@ const EEXIST: i64 = 17;
 const ESPIPE: i64 = 29;
 const EPIPE:  i64 = 32;
 const ENOSYS: i64 = 38;
+const ENOTEMPTY: i64 = 39;
 
 // Константы для lseek, mmap, fcntl и stat
 // Редактировал: CubeDev
@@ -532,14 +534,45 @@ unsafe fn cwd_snapshot() -> (u32, [u8; MAX_PATH], usize) {
     (CWD_CLUSTER, CWD_PATH, CWD_PATH_LEN)
 }
 
+// собирает абсолютный путь из текущего каталога и пользовательского аргумента.
+unsafe fn absolute_path(input: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
+    if input.is_empty() || input.len() > MAX_PATH {
+        return None;
+    }
+    if input[0] == b'/' {
+        out[..input.len()].copy_from_slice(input);
+        return Some(input.len());
+    }
+    let (_, cwd_path, cwd_len) = cwd_snapshot();
+    if cwd_len == 0 || cwd_len > MAX_PATH {
+        return None;
+    }
+    let mut len = cwd_len;
+    out[..len].copy_from_slice(&cwd_path[..len]);
+    if out[len - 1] != b'/' {
+        if len >= MAX_PATH { return None; }
+        out[len] = b'/';
+        len += 1;
+    }
+    if len + input.len() > MAX_PATH {
+        return None;
+    }
+    out[len..len + input.len()].copy_from_slice(input);
+    Some(len + input.len())
+}
+
 // Opens a file for writing. O_CREAT creates it when missing; without O_TRUNC the existing contents are kept.
 unsafe fn open_for_write(flags: u64, input: &[u8]) -> u64 {
-    let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
-    if fs::resolve(cwd_cluster, &cwd_path[..cwd_len], input).is_none() {
+    let mut abs = [0u8; MAX_PATH];
+    let abs_len = match absolute_path(input, &mut abs) {
+        Some(n) => n,
+        None => return u64::MAX,
+    };
+    if fs::resolve(0, b"/", &abs[..abs_len]).is_none() {
         if flags & O_CREAT == 0 { return u64::MAX; }
-        if !fs::write_file(cwd_cluster, input, &[]) { return u64::MAX; }
+        if !fs::write_file(0, &abs[..abs_len], &[]) { return u64::MAX; }
     }
-    let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], input) {
+    let resolved = match fs::resolve(0, b"/", &abs[..abs_len]) {
         Some(r) => r,
         None => return u64::MAX,
     };
@@ -849,7 +882,17 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             let old = &buf[..sep];
             let new = &buf[sep + 1..len];
             unsafe {
-                if fs::rename(CWD_CLUSTER, old, new) { 0 } else { err(ENOENT) }
+                let mut old_abs = [0u8; MAX_PATH];
+                let mut new_abs = [0u8; MAX_PATH];
+                let old_len = match absolute_path(old, &mut old_abs) {
+                    Some(n) => n,
+                    None => return err(ENOENT),
+                };
+                let new_len = match absolute_path(new, &mut new_abs) {
+                    Some(n) => n,
+                    None => return err(ENOENT),
+                };
+                if fs::rename(0, &old_abs[..old_len], &new_abs[..new_len]) { 0 } else { err(ENOENT) }
             }
         }
         SYS_GETDENTS => {
@@ -936,7 +979,15 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 Some(n) => n, None => return err(EFAULT),
             };
             unsafe {
-                if fs::mkdir(CWD_CLUSTER, &pathbuf[..pathlen]) { 0 } else { err(EEXIST) }
+                let mut abs = [0u8; MAX_PATH];
+                let abs_len = match absolute_path(&pathbuf[..pathlen], &mut abs) {
+                    Some(n) => n,
+                    None => return err(ENOENT),
+                };
+                if fs::stat(0, &abs[..abs_len]).is_some() {
+                    return err(EEXIST);
+                }
+                if fs::mkdir(0, &abs[..abs_len]) { 0 } else { err(ENOENT) }
             }
         }
         SYS_UNLINK => {
@@ -946,11 +997,36 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 Some(n) => n, None => return err(EFAULT),
             };
             unsafe {
-                // unlink removes only files; directories go through rmdir semantics
-                if let Some(st) = fs::stat(CWD_CLUSTER, &pathbuf[..pathlen]) {
-                    if st.is_dir != 0 { return err(EINVAL); }
+                let mut abs = [0u8; MAX_PATH];
+                let abs_len = match absolute_path(&pathbuf[..pathlen], &mut abs) {
+                    Some(n) => n,
+                    None => return err(ENOENT),
+                };
+                // unlink removes only files; directories go through rmdir
+                if let Some(st) = fs::stat(0, &abs[..abs_len]) {
+                    if st.is_dir != 0 { return err(EISDIR); }
                 }
-                if fs::unlink(CWD_CLUSTER, &pathbuf[..pathlen]) { 0 } else { err(ENOENT) }
+                if fs::unlink(0, &abs[..abs_len]) { 0 } else { err(ENOENT) }
+            }
+        }
+        SYS_RMDIR => {
+            if a1 == 0 || a2 == 0 { return err(EFAULT); }
+            let mut pathbuf = [0u8; MAX_PATH];
+            let pathlen = match unsafe { copy_user_str(a1, a2, &mut pathbuf) } {
+                Some(n) => n, None => return err(EFAULT),
+            };
+            unsafe {
+                let mut abs = [0u8; MAX_PATH];
+                let abs_len = match absolute_path(&pathbuf[..pathlen], &mut abs) {
+                    Some(n) => n,
+                    None => return err(ENOENT),
+                };
+                let st = match fs::stat(0, &abs[..abs_len]) {
+                    Some(s) => s,
+                    None => return err(ENOENT),
+                };
+                if st.is_dir == 0 { return err(ENOTDIR); }
+                if fs::rmdir(0, &abs[..abs_len], false) { 0 } else { err(ENOTEMPTY) }
             }
         }
         SYS_DEBUG => {

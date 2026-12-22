@@ -155,15 +155,22 @@ impl Ext4 {
         let mut bgid;
         let mut idx_in_bg;
 
+        let block_group_count = super_block.block_group_count();
+        if block_group_count == 0 {
+            return_errno_with_message!(Errno::ENOSPC, "No block groups available");
+        }
         if let Some(goal) = goal {
             bgid = self.get_bgid_of_block(goal);
             idx_in_bg = self.addr_to_idx_bg(goal);
         } else {
-            bgid = 1;
+            bgid = 0;
+            idx_in_bg = 0;
+        }
+        if bgid >= block_group_count {
+            bgid = 0;
             idx_in_bg = 0;
         }
 
-        let block_group_count = super_block.block_group_count();
         let mut count = block_group_count;
 
         while count > 0 {
