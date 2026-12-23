@@ -34,6 +34,22 @@ impl Qos {
     }
 }
 
+#[derive(Copy, Clone)]
+pub struct UserRegs {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+}
+
+impl UserRegs {
+    pub const fn zero() -> Self {
+        Self { rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0 }
+    }
+}
+
 #[repr(C)]
 pub struct Task {
     pub rsp: u64,
@@ -62,6 +78,12 @@ pub struct Task {
     pub sig_mask: u64,
     pub sig_handlers: [u64; 32],
     pub name: [u8; 16],
+    /// база TLS (IA32_FS_BASE) для linux-совместимых программ
+    pub fs_base: u64,
+    /// загружен ли образ с linux ABI (glibc/busybox)
+    pub linux_abi: bool,
+    /// callee-saved регистры для старта дочернего процесса после fork/clone
+    pub regs: UserRegs,
 }
 
 impl Task {
@@ -74,6 +96,7 @@ impl Task {
             ppid: 0, exit_code: 0,
             sig_pending: 0, sig_mask: 0, sig_handlers: [0; 32],
             name: [0; 16],
+            fs_base: 0, linux_abi: false, regs: UserRegs::zero(),
         }
     }
 

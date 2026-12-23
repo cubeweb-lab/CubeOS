@@ -72,6 +72,8 @@ const ESPIPE: i64 = 29;
 const EPIPE:  i64 = 32;
 const ENOSYS: i64 = 38;
 const ENOTEMPTY: i64 = 39;
+const ENOSPC: i64 = 28;
+const ENOTTY: i64 = 25;
 
 // Константы для lseek, mmap, fcntl и stat
 // Редактировал: CubeDev
@@ -143,6 +145,12 @@ static mut KERNEL_RSP: u64 = 0;
 static mut USER_RSP:   u64 = 0;
 static mut USER_RIP:   u64 = 0;
 static mut USER_R10:   u64 = 0;
+static mut USER_RBX:   u64 = 0;
+static mut USER_RBP:   u64 = 0;
+static mut USER_R12:   u64 = 0;
+static mut USER_R13:   u64 = 0;
+static mut USER_R14:   u64 = 0;
+static mut USER_R15:   u64 = 0;
 
 // Указатели кучи (brk) и анонимного mmap текущего процесса
 // Редактировал: CubeDev
@@ -364,6 +372,15 @@ unsafe fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+pub fn captured_user_regs() -> crate::sched::UserRegs {
+    unsafe {
+        crate::sched::UserRegs {
+            rbx: USER_RBX, rbp: USER_RBP,
+            r12: USER_R12, r13: USER_R13, r14: USER_R14, r15: USER_R15,
+        }
+    }
+}
+
 /// Stack the syscall entry switches to. The scheduler updates it on every switch to a user task.
 pub fn set_kernel_rsp(kernel_rsp: u64) {
     unsafe { KERNEL_RSP = kernel_rsp };
@@ -401,6 +418,12 @@ unsafe extern "C" fn syscall_entry() {
         "mov [rip + {user_r10}], r10",
         "mov [rip + {user_rsp}], rsp",
         "mov [rip + {user_rip}], rcx",
+        "mov [rip + {user_rbx}], rbx",
+        "mov [rip + {user_rbp}], rbp",
+        "mov [rip + {user_r12}], r12",
+        "mov [rip + {user_r13}], r13",
+        "mov [rip + {user_r14}], r14",
+        "mov [rip + {user_r15}], r15",
         "mov r10, rsp",
         "mov rsp, [rip + {kernel_rsp}]",
         "push r10",
@@ -422,9 +445,9 @@ unsafe extern "C" fn syscall_entry() {
         "pop rax",
 
         // System V: (num=rdi, a1=rsi, a2=rdx, a3=rcx, a4=r8, a5=r9)
-        // Редактировал: CubeDev
+        // на вершине стека лежит исходный пользовательский r10, а не rsp
         "mov r9, r8",
-        "mov r8, r10",
+        "mov r8, [rsp]",
         "mov rcx, rdx",
         "mov rdx, rsi",
         "mov rsi, rdi",
@@ -460,6 +483,12 @@ unsafe extern "C" fn syscall_entry() {
         user_rsp   = sym USER_RSP,
         user_rip   = sym USER_RIP,
         user_r10   = sym USER_R10,
+        user_rbx   = sym USER_RBX,
+        user_rbp   = sym USER_RBP,
+        user_r12   = sym USER_R12,
+        user_r13   = sym USER_R13,
+        user_r14   = sym USER_R14,
+        user_r15   = sym USER_R15,
         kernel_rsp = sym KERNEL_RSP,
         handler    = sym syscall_dispatch,
     );
@@ -559,6 +588,36 @@ unsafe fn absolute_path(input: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize>
     }
     out[len..len + input.len()].copy_from_slice(input);
     Some(len + input.len())
+}
+
+// Открывает файл по уже скопированному пути (общий код CubeOS и Linux ABI)
+unsafe fn open_path_bytes(flags: u64, path: &[u8]) -> u64 {
+    if flags & (O_WRONLY | O_RDWR) != 0 {
+        let r = open_for_write(flags, path);
+        return if r == u64::MAX { err(ENOENT) } else { r };
+    }
+    let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+    let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], path) {
+        Some(r) => r,
+        None => return err(ENOENT),
+    };
+    let abs_len = resolved.path_len as usize;
+    let stat = match fs::stat(0, &resolved.path[..abs_len]) {
+        Some(s) => s,
+        None => return err(ENOENT),
+    };
+    let table = current_fds();
+    let fd = match fd_alloc(table) {
+        Some(fd) => fd,
+        None => return err(EMFILE),
+    };
+    if stat.is_dir != 0 {
+        (*table)[fd].kind = FdKind::Dir { path: resolved.path, path_len: abs_len, pos: 0 };
+    } else {
+        if flags & O_DIRECTORY != 0 { return err(ENOTDIR); }
+        (*table)[fd].kind = FdKind::File { path: resolved.path, path_len: abs_len, size: stat.size, offset: 0 };
+    }
+    fd as u64
 }
 
 // Opens a file for writing. O_CREAT creates it when missing; without O_TRUNC the existing contents are kept.
@@ -672,7 +731,8 @@ fn shifted(c: u8) -> u8 {
 #[no_mangle]
 /*extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {*/
 // Закомментировал: CubeDev
-extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> u64 {
+extern "C" fn cubeos_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let _ = a5;
     match num {
         SYS_WRITE => {
             let fd = a1 as usize;
@@ -833,35 +893,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             let pathlen = match unsafe { copy_user_str(a2, a3, &mut pathbuf) } {
                 Some(n) => n, None => return err(EFAULT),
             };
-            if a1 & (O_WRONLY | O_RDWR) != 0 {
-                let r = unsafe { open_for_write(a1, &pathbuf[..pathlen]) };
-                return if r == u64::MAX { err(ENOENT) } else { r };
-            }
-            unsafe {
-                let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
-                let resolved = match fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
-                    Some(r) => r,
-                    None => return err(ENOENT),
-                };
-                let abs_len = resolved.path_len as usize;
-                let stat = match fs::stat(0, &resolved.path[..abs_len]) {
-                    Some(s) => s,
-                    None => return err(ENOENT),
-                };
-                let table = current_fds();
-                let fd = match fd_alloc(table) {
-                    Some(fd) => fd,
-                    None => return err(EMFILE),
-                };
-
-                if stat.is_dir != 0 {
-                    (*table)[fd].kind = FdKind::Dir { path: resolved.path, path_len: abs_len, pos: 0 };
-                } else {
-                    if a1 & O_DIRECTORY != 0 { return err(ENOTDIR); }
-                    (*table)[fd].kind = FdKind::File { path: resolved.path, path_len: abs_len, size: stat.size, offset: 0 };
-                }
-                fd as u64
-            }
+            unsafe { open_path_bytes(a1, &pathbuf[..pathlen]) }
         }
         SYS_CLOSE => {
             if a1 < MAX_FD as u64 {
@@ -1475,6 +1507,8 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 ) {
                     Some(pid) => {
                         init_task_fds_for_pid(pid, Some(parent_slot));
+                        crate::sched::inherit_user_state(pid, parent_slot);
+                        crate::sched::set_task_regs(pid, captured_user_regs());
                         pid
                     }
                     None => {
@@ -1499,6 +1533,7 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             };
             let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
             let cr3 = crate::sched::current_cr3();
+            let parent_slot = crate::sched::current_slot();
             match crate::sched::spawn_user(
                 cr3,
                 child_rip,
@@ -1508,7 +1543,12 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 crate::sched::Qos::Interactive,
                 b"thread",
             ) {
-                Some(pid) => pid,
+                Some(pid) => {
+                    init_task_fds_for_pid(pid, Some(parent_slot));
+                    crate::sched::inherit_user_state(pid, parent_slot);
+                    crate::sched::set_task_regs(pid, captured_user_regs());
+                    pid
+                }
                 None => {
                     crate::memory::deallocate_frame(kframe);
                     err(EAGAIN)
@@ -1530,31 +1570,55 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
                 Ok(s) => s,
                 Err(_) => return err(EINVAL),
             };
+            let (cwd_cluster, cwd_path, cwd_len) = unsafe { cwd_snapshot() };
+            let resolved = match crate::fs::resolve(cwd_cluster, &cwd_path[..cwd_len], &pathbuf[..pathlen]) {
+                Some(r) => r,
+                None => return err(ENOENT),
+            };
+            let abs_len = resolved.path_len as usize;
             let program_buf = unsafe { &mut crate::loader::PROGRAM_BUF.0 };
-            let size = match crate::fs::read(0, &pathbuf[..pathlen], 0, program_buf) {
+            let size = match crate::fs::read(0, &resolved.path[..abs_len], 0, program_buf) {
                 Some(n) => n,
                 None => return err(ENOENT),
             };
-            let mut aspace = match crate::vmm::AddressSpace::new() {
-                Some(a) => a,
-                None => return err(ENOMEM),
-            };
-            let arg0: &[u8] = &pathbuf[..pathlen];
-            let args = [arg0];
-            match crate::loader::spawn_program_args(
-                &mut aspace,
-                &program_buf[..size],
-                path_str,
-                crate::sched::Qos::Interactive,
-                &args,
-                Some(crate::sched::current_slot()),
-            ) {
-                Some(pid) => pid,
-                None => {
-                    crate::vmm::destroy_pml4(aspace.pml4_phys());
-                    err(ENOEXEC)
+            if size < 4 || program_buf[0..4] != [0x7F, b'E', b'L', b'F'] {
+                return err(ENOEXEC);
+            }
+            let mut arg_buf = [[0u8; MAX_PATH]; 32];
+            let mut arg_len = [0usize; 32];
+            let mut argc = 0usize;
+            if a3 != 0 {
+                // a3 = указатель на массив указателей argv, завершённый NULL
+                for i in 0..32 {
+                    let slot = a3 + (i * 8) as u64;
+                    if !is_user_address(slot) { break; }
+                    let p = unsafe { *(slot as *const u64) };
+                    if p == 0 { break; }
+                    let l = match unsafe { user_cstr(p, &mut arg_buf[i]) } {
+                        Some(l) => l,
+                        None => return err(EFAULT),
+                    };
+                    arg_len[i] = l;
+                    argc = i + 1;
                 }
             }
+            let mut args: [&[u8]; 32] = [b""; 32];
+            if argc == 0 {
+                args[0] = &pathbuf[..pathlen];
+                argc = 1;
+            } else {
+                for i in 0..argc {
+                    args[i] = &arg_buf[i][..arg_len[i]];
+                }
+            }
+            let (cr3, entry, rsp, linux) = match crate::loader::load_exec_image(
+                &program_buf[..size], path_str, &args[..argc], &[],
+            ) {
+                Some(v) => v,
+                None => return err(ENOEXEC),
+            };
+            crate::sched::set_current_linux_abi(linux);
+            crate::sched::replace_current_user(cr3, entry, rsp, 0);
         }
         // Ожидание завершения дочернего процесса (waitpid / wait4)
         // Редактировал: CubeDev
@@ -1779,5 +1843,1020 @@ extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5
             crate::serial::send_string("\n");
             err(ENOSYS)
         }
+    }
+}
+
+
+// === Совместимость с Linux x86_64 syscall ABI (для glibc/busybox) ===
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct LinuxStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_nlink: u64,
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    __pad0: u32,
+    st_rdev: u64,
+    st_size: i64,
+    st_blksize: i64,
+    st_blocks: i64,
+    st_atime: i64,
+    st_atime_nsec: i64,
+    st_mtime: i64,
+    st_mtime_nsec: i64,
+    st_ctime: i64,
+    st_ctime_nsec: i64,
+    __unused: [i64; 3],
+}
+
+fn linux_stat_from_kernel(k: &KernelStat) -> LinuxStat {
+    LinuxStat {
+        st_dev: k.st_dev,
+        st_ino: k.st_ino,
+        st_nlink: k.st_nlink as u64,
+        st_mode: k.st_mode,
+        st_uid: k.st_uid,
+        st_gid: k.st_gid,
+        __pad0: 0,
+        st_rdev: k.st_rdev,
+        st_size: k.st_size as i64,
+        st_blksize: k.st_blksize as i64,
+        st_blocks: k.st_blocks as i64,
+        st_atime: k.st_atime,
+        st_atime_nsec: 0,
+        st_mtime: k.st_mtime,
+        st_mtime_nsec: 0,
+        st_ctime: k.st_ctime,
+        st_ctime_nsec: 0,
+        __unused: [0; 3],
+    }
+}
+
+unsafe fn user_cstr(ptr: u64, out: &mut [u8]) -> Option<usize> {
+    if ptr == 0 || !is_user_address(ptr) {
+        return None;
+    }
+    for i in 0..out.len() {
+        let addr = ptr.wrapping_add(i as u64);
+        if !is_user_address(addr) {
+            return None;
+        }
+        let b = *(addr as *const u8);
+        if b == 0 {
+            return Some(i);
+        }
+        out[i] = b;
+    }
+    None
+}
+
+unsafe fn copy_user_bytes(ptr: u64, out: &mut [u8]) -> Option<()> {
+    if out.is_empty() {
+        return Some(());
+    }
+    if !user_range_ok(ptr, out.len()) {
+        return None;
+    }
+    let src = ptr as *const u8;
+    for i in 0..out.len() {
+        out[i] = *src.add(i);
+    }
+    Some(())
+}
+
+unsafe fn write_user_bytes_u64(ptr: u64, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    if !user_range_ok(ptr, data.len()) {
+        return false;
+    }
+    let dst = ptr as *mut u8;
+    for i in 0..data.len() {
+        *dst.add(i) = data[i];
+    }
+    true
+}
+
+unsafe fn write_linux_stat(ptr: u64, k: &KernelStat) -> u64 {
+    let st = linux_stat_from_kernel(k);
+    let bytes = core::slice::from_raw_parts(&st as *const LinuxStat as *const u8, core::mem::size_of::<LinuxStat>());
+    if !write_user_bytes_u64(ptr, bytes) {
+        return err(EFAULT);
+    }
+    0
+}
+
+unsafe fn kernel_stat_fd(fd: usize) -> Result<KernelStat, u64> {
+    if fd >= MAX_FD {
+        return Err(err(EBADF));
+    }
+    let table = current_fds();
+    let kind = (*table)[fd].kind;
+    let console_stat = |ino: usize| KernelStat {
+        st_dev: 0, st_ino: ino as u64, st_mode: S_IFCHR | 0o666,
+        st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+        st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+    };
+    Ok(match kind {
+        FdKind::Console | FdKind::Free if fd < 3 => console_stat(fd),
+        FdKind::Console => console_stat(fd),
+        FdKind::File { size, .. } => KernelStat {
+            st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size as u64,
+            st_blksize: 4096, st_blocks: ((size as u64) + 511) / 512,
+            st_atime: 0, st_mtime: 0, st_ctime: 0,
+        },
+        FdKind::Dir { .. } => KernelStat {
+            st_dev: 1, st_ino: fd as u64, st_mode: S_IFDIR | 0o755,
+            st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+        },
+        FdKind::Write { slot, .. } => {
+            let size = if slot < MAX_WRITE_SLOTS { WRITE_SIZE[slot] } else { 0 } as u64;
+            KernelStat {
+                st_dev: 1, st_ino: fd as u64, st_mode: S_IFREG | 0o644,
+                st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: size,
+                st_blksize: 4096, st_blocks: (size + 511) / 512,
+                st_atime: 0, st_mtime: 0, st_ctime: 0,
+            }
+        }
+        FdKind::PipeRead(pid) | FdKind::PipeWrite(pid) => KernelStat {
+            st_dev: 0, st_ino: pid as u64, st_mode: 0o010600,
+            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+        },
+        FdKind::Free => return Err(err(EBADF)),
+    })
+}
+
+unsafe fn kernel_stat_path(path: &[u8]) -> Result<KernelStat, u64> {
+    let (cwd_cluster, cwd_path, cwd_len) = cwd_snapshot();
+    let resolved = fs::resolve(cwd_cluster, &cwd_path[..cwd_len], path).ok_or(err(ENOENT))?;
+    let abs_len = resolved.path_len as usize;
+    let info = fs::stat(0, &resolved.path[..abs_len]).ok_or(err(ENOENT))?;
+    Ok(if info.is_dir != 0 {
+        KernelStat {
+            st_dev: 1, st_ino: 1, st_mode: S_IFDIR | 0o755,
+            st_nlink: 2, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: 0,
+            st_blksize: 4096, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0,
+        }
+    } else {
+        KernelStat {
+            st_dev: 1, st_ino: 1, st_mode: S_IFREG | 0o644,
+            st_nlink: 1, st_uid: 0, st_gid: 0, st_rdev: 0, st_size: info.size as u64,
+            st_blksize: 4096, st_blocks: ((info.size as u64) + 511) / 512,
+            st_atime: 0, st_mtime: 0, st_ctime: 0,
+        }
+    })
+}
+
+fn linux_stat_path(path_ptr: u64, out: u64) -> u64 {
+    let mut buf = [0u8; MAX_PATH];
+    let len = match unsafe { user_cstr(path_ptr, &mut buf) } {
+        Some(l) => l,
+        None => return err(EFAULT),
+    };
+    if len == 0 || !is_user_address(out) {
+        return err(ENOENT);
+    }
+    match unsafe { kernel_stat_path(&buf[..len]) } {
+        Ok(k) => unsafe { write_linux_stat(out, &k) },
+        Err(e) => e,
+    }
+}
+
+fn linux_fstat_fd(fd: u64, out: u64) -> u64 {
+    if !is_user_address(out) {
+        return err(EFAULT);
+    }
+    match unsafe { kernel_stat_fd(fd as usize) } {
+        Ok(k) => unsafe { write_linux_stat(out, &k) },
+        Err(e) => e,
+    }
+}
+
+/// Копирует dirfd-относительный путь в абсолютный вид; для AT_FDCWD возвращает исходный путь.
+unsafe fn resolve_dirfd_path(dirfd: i64, path: &[u8], out: &mut [u8; MAX_PATH]) -> Option<usize> {
+    if path.first() == Some(&b'/') || dirfd == -100 {
+        if path.len() > MAX_PATH { return None; }
+        out[..path.len()].copy_from_slice(path);
+        return Some(path.len());
+    }
+    if dirfd < 0 || dirfd as usize >= MAX_FD { return None; }
+    let table = current_fds();
+    let (base, base_len) = match (*table)[dirfd as usize].kind {
+        FdKind::Dir { path, path_len, .. } => (path, path_len),
+        _ => return None,
+    };
+    let mut len = base_len;
+    if len == 0 || len >= MAX_PATH { return None; }
+    out[..len].copy_from_slice(&base[..len]);
+    if out[len - 1] != b'/' {
+        if len + 1 >= MAX_PATH { return None; }
+        out[len] = b'/';
+        len += 1;
+    }
+    if len + path.len() >= MAX_PATH { return None; }
+    out[len..len + path.len()].copy_from_slice(path);
+    Some(len + path.len())
+}
+
+fn linux_openat(dirfd: i64, path_ptr: u64, flags: u64) -> u64 {
+    let mut pbuf = [0u8; MAX_PATH];
+    let plen = match unsafe { user_cstr(path_ptr, &mut pbuf) } {
+        Some(l) => l,
+        None => return err(EFAULT),
+    };
+    if plen == 0 {
+        return err(ENOENT);
+    }
+    let mut abs = [0u8; MAX_PATH];
+    let abs_len = match unsafe { resolve_dirfd_path(dirfd, &pbuf[..plen], &mut abs) } {
+        Some(n) => n,
+        None => return err(ENOENT),
+    };
+    unsafe { open_path_bytes(flags, &abs[..abs_len]) }
+}
+
+fn linux_ioctl(fd: u64, req: u64, arg: u64) -> u64 {
+    let fd = fd as usize;
+    if fd >= MAX_FD {
+        return err(EBADF);
+    }
+    unsafe {
+        let table = current_fds();
+        if let FdKind::Free = (*table)[fd].kind {
+            if fd >= 3 { return err(EBADF); }
+        }
+    }
+    match req {
+        0x5401 => {
+            // TCGETS: терминал для интерактивного шелла
+            // ядро отдаёт termios в 36-байтовом формате NCCS=19, без скоростей
+            let mut t = [0u8; 36];
+            t[0..4].copy_from_slice(&(0x100u32 | 0x400u32).to_le_bytes());
+            t[4..8].copy_from_slice(&(0x1u32 | 0x4u32).to_le_bytes());
+            t[8..12].copy_from_slice(&(0xfu32 | 0x30u32 | 0x80u32).to_le_bytes());
+            t[12..16].copy_from_slice(&(0x1u32 | 0x2u32 | 0x8u32 | 0x8000u32).to_le_bytes());
+            t[16] = 0;
+            t[17 + 0] = 3;    // VINTR
+            t[17 + 1] = 28;   // VQUIT
+            t[17 + 2] = 127;  // VERASE
+            t[17 + 3] = 21;   // VKILL
+            t[17 + 4] = 4;    // VEOF
+            t[17 + 5] = 0;    // VTIME
+            t[17 + 6] = 1;    // VMIN
+            if !unsafe { write_user_bytes_u64(arg, &t) } { return err(EFAULT); }
+            0
+        }
+        0x5402 | 0x5403 | 0x5404 => 0,
+        0x5413 => {
+            let ws = [25u16, 80, 0, 0];
+            let mut b = [0u8; 8];
+            for i in 0..4 { b[i * 2..i * 2 + 2].copy_from_slice(&ws[i].to_le_bytes()); }
+            if !unsafe { write_user_bytes_u64(arg, &b) } { return err(EFAULT); }
+            0
+        }
+        0x5414 => 0,
+        0x540f => {
+            let pid = crate::sched::current_pid() as u32;
+            if !unsafe { write_user_bytes_u64(arg, &pid.to_le_bytes()) } { return err(EFAULT); }
+            0
+        }
+        0x5410 => 0,
+        0x541b => {
+            if !unsafe { write_user_bytes_u64(arg, &0u32.to_le_bytes()) } { return err(EFAULT); }
+            0
+        }
+        _ => err(ENOTTY),
+    }
+}
+
+fn linux_poll(fds: u64, nfds: u64, timeout: i64) -> u64 {
+    let n = nfds as usize;
+    if n > 64 {
+        return err(EINVAL);
+    }
+    let mut ready = 0usize;
+    for i in 0..n {
+        let ent = fds + (i * 8) as u64;
+        if !unsafe { user_range_ok(ent, 8) } {
+            return err(EFAULT);
+        }
+        unsafe {
+            let fd = *(ent as *const i32);
+            let events = *((ent + 4) as *const i16);
+            let mut revents: i16 = 0;
+            if fd >= 0 {
+                let fd = fd as usize;
+                if fd >= MAX_FD {
+                    revents = 0x20; // POLLNVAL
+                } else {
+                    let table = current_fds();
+                    match (*table)[fd].kind {
+                        FdKind::Console | FdKind::Free if fd < 3 => {
+                            revents = events & (0x1 | 0x4);
+                        }
+                        FdKind::Console | FdKind::File { .. } | FdKind::Dir { .. } | FdKind::Write { .. } => {
+                            revents = events & (0x1 | 0x4);
+                        }
+                        FdKind::PipeRead(pid) => {
+                            if pid < MAX_PIPES {
+                                let p = &PIPES[pid];
+                                if p.len > 0 { revents |= 0x1; }
+                                if p.writers == 0 { revents |= 0x10; }
+                            }
+                        }
+                        FdKind::PipeWrite(pid) => {
+                            if pid < MAX_PIPES {
+                                let p = &PIPES[pid];
+                                if p.readers == 0 { revents |= 0x20; }
+                                else { revents |= events & 0x4; }
+                            }
+                        }
+                        FdKind::Free => revents = 0x20,
+                    }
+                }
+            }
+            *((ent + 6) as *mut i16) = revents;
+            if revents != 0 { ready += 1; }
+        }
+    }
+    if ready == 0 && timeout > 0 {
+        let ticks = ((timeout as u64) + 9) / 10;
+        for _ in 0..ticks {
+            unsafe { asm!("sti; hlt; cli"); }
+        }
+    }
+    ready as u64
+}
+
+fn linux_readv(fd: u64, iov: u64, iovcnt: u64) -> u64 {
+    if iovcnt > 64 {
+        return err(EINVAL);
+    }
+    let mut total = 0u64;
+    for i in 0..iovcnt {
+        let ent = iov + i * 16;
+        if !unsafe { user_range_ok(ent, 16) } {
+            return err(EFAULT);
+        }
+        let (base, len) = unsafe {
+            (*(ent as *const u64), *((ent + 8) as *const u64))
+        };
+        if len == 0 { continue; }
+        let r = cubeos_dispatch(SYS_READ, fd, base, len, 0, 0);
+        if (r as i64) < 0 { return if total > 0 { total } else { r }; }
+        total += r;
+        if r < len { break; }
+    }
+    total
+}
+
+fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
+    if iovcnt > 64 {
+        return err(EINVAL);
+    }
+    let mut total = 0u64;
+    for i in 0..iovcnt {
+        let ent = iov + i * 16;
+        if !unsafe { user_range_ok(ent, 16) } {
+            return err(EFAULT);
+        }
+        let (base, len) = unsafe {
+            (*(ent as *const u64), *((ent + 8) as *const u64))
+        };
+        if len == 0 { continue; }
+        let r = cubeos_dispatch(SYS_WRITE, fd, base, len, 0, 0);
+        if (r as i64) < 0 { return if total > 0 { total } else { r }; }
+        total += r;
+        if r < len { break; }
+    }
+    total
+}
+
+fn linux_pread64(fd: u64, buf: u64, count: u64, offset: u64) -> u64 {
+    if count == 0 { return 0; }
+    if !unsafe { user_range_ok(buf, count as usize) } { return err(EFAULT); }
+    let fd = fd as usize;
+    if fd >= MAX_FD { return err(EBADF); }
+    unsafe {
+        let table = current_fds();
+        match (*table)[fd].kind {
+            FdKind::File { path, path_len, size, .. } => {
+                if offset >= size as u64 { return 0; }
+                let avail = (size as u64 - offset) as usize;
+                let want = (count as usize).min(avail);
+                let out = core::slice::from_raw_parts_mut(buf as *mut u8, want);
+                match fs::read(0, &path[..path_len], offset as u32, out) {
+                    Some(n) => n as u64,
+                    None => err(ENOENT),
+                }
+            }
+            FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::Console => err(ESPIPE),
+            _ => err(EINVAL),
+        }
+    }
+}
+
+fn linux_pwrite64(fd: u64, buf: u64, count: u64, offset: u64) -> u64 {
+    if count == 0 { return 0; }
+    if !unsafe { user_range_ok(buf, count as usize) } { return err(EFAULT); }
+    let fd = fd as usize;
+    if fd >= MAX_FD { return err(EBADF); }
+    unsafe {
+        let table = current_fds();
+        let slot = match (*table)[fd].kind {
+            FdKind::Write { slot, .. } => slot,
+            _ => return err(EBADF),
+        };
+        if slot >= MAX_WRITE_SLOTS { return err(EBADF); }
+        let old_pos = WRITE_POS[slot];
+        WRITE_POS[slot] = offset as usize;
+        let r = write_file_fd(fd, buf, count);
+        WRITE_POS[slot] = old_pos;
+        if r == u64::MAX { err(ENOSPC) } else { r }
+    }
+}
+
+fn linux_write_uname(ptr: u64) -> u64 {
+    let mut buf = [0u8; 6 * 65];
+    let fields: [&[u8]; 6] = [b"Linux", b"cubeos", b"6.1.0", b"#1 CubeOS", b"x86_64", b"(none)"];
+    for (i, f) in fields.iter().enumerate() {
+        let start = i * 65;
+        let n = f.len().min(64);
+        buf[start..start + n].copy_from_slice(&f[..n]);
+    }
+    if !unsafe { write_user_bytes_u64(ptr, &buf) } { return err(EFAULT); }
+    0
+}
+
+fn linux_getrandom(ptr: u64, len: u64, _flags: u64) -> u64 {
+    if len == 0 { return 0; }
+    if !unsafe { user_range_ok(ptr, len as usize) } { return err(EFAULT); }
+    unsafe {
+        let mut state = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed)
+            ^ (crate::sched::current_pid().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (ptr.wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1);
+        let dst = ptr as *mut u8;
+        for i in 0..len as usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *dst.add(i) = (state & 0xFF) as u8;
+        }
+    }
+    len
+}
+
+fn linux_prlimit(a2: u64, a3: u64, a4: u64) -> u64 {
+    let resource = a2;
+    let (cur, max) = match resource {
+        3 => (8u64 * 1024 * 1024, 8u64 * 1024 * 1024), // RLIMIT_STACK
+        7 => (1024u64, 1024u64),                      // RLIMIT_NOFILE
+        _ => (u64::MAX, u64::MAX),
+    };
+    // новое ограничение игнорируем, старым делимся с glibc
+    let _ = a3;
+    if a4 != 0 {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&cur.to_le_bytes());
+        b[8..16].copy_from_slice(&max.to_le_bytes());
+        if !unsafe { write_user_bytes_u64(a4, &b) } { return err(EFAULT); }
+    }
+    0
+}
+
+fn linux_getrlimit(resource: u64, out: u64) -> u64 {
+    linux_prlimit(resource, 0, out)
+}
+
+fn linux_gettimeofday(tv: u64, _tz: u64) -> u64 {
+    let ticks = crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let sec = (ticks / 100) as i64;
+    let usec = ((ticks % 100) * 10_000) as i64;
+    if tv != 0 {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&sec.to_le_bytes());
+        b[8..16].copy_from_slice(&usec.to_le_bytes());
+        if !unsafe { write_user_bytes_u64(tv, &b) } { return err(EFAULT); }
+    }
+    0
+}
+
+fn linux_arch_prctl(code: u64, addr: u64) -> u64 {
+    match code {
+        0x1001 => 0, // ARCH_SET_GS игнорируем
+        0x1002 => {
+            crate::sched::set_current_fs_base(addr);
+            0
+        }
+        0x1003 => {
+            let cur = crate::sched::current_fs_base();
+            if !unsafe { write_user_bytes_u64(addr, &cur.to_le_bytes()) } { return err(EFAULT); }
+            0
+        }
+        0x1004 => {
+            if !unsafe { write_user_bytes_u64(addr, &0u64.to_le_bytes()) } { return err(EFAULT); }
+            0
+        }
+        _ => err(EINVAL),
+    }
+}
+
+fn linux_clone(flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> u64 {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    if flags & CLONE_VM == 0 {
+        let pid = cubeos_dispatch(SYS_FORK, 0, 0, 0, 0, 0);
+        if (pid as i64) > 0 {
+            unsafe {
+                if flags & CLONE_PARENT_SETTID != 0 && is_user_address(parent_tid) {
+                    *(parent_tid as *mut u32) = pid as u32;
+                }
+                if flags & CLONE_CHILD_SETTID != 0 && is_user_address(child_tid) {
+                    *(child_tid as *mut u32) = pid as u32;
+                }
+            }
+        }
+        return pid;
+    }
+    let child_rsp = if child_stack != 0 { child_stack } else { unsafe { USER_RSP } };
+    if child_rsp == 0 || !is_user_address(child_rsp) {
+        return err(EINVAL);
+    }
+    let kframe = match crate::memory::allocate_frame() {
+        Some(f) => f,
+        None => return err(ENOMEM),
+    };
+    let kstack = crate::memory::PHYS_MAP_BASE + kframe.start_address().as_u64();
+    let parent_slot = crate::sched::current_slot();
+    let cr3 = crate::sched::current_cr3();
+    unsafe {
+        match crate::sched::spawn_user(
+            cr3, USER_RIP, child_rsp, kstack, 1, crate::sched::Qos::Interactive, b"thread",
+        ) {
+            Some(pid) => {
+                init_task_fds_for_pid(pid, Some(parent_slot));
+                crate::sched::inherit_user_state(pid, parent_slot);
+                crate::sched::set_task_regs(pid, captured_user_regs());
+                if tls != 0 {
+                    crate::sched::set_task_fs_base(pid, tls);
+                }
+                if flags & CLONE_PARENT_SETTID != 0 && is_user_address(parent_tid) {
+                    *(parent_tid as *mut u32) = pid as u32;
+                }
+                if flags & CLONE_CHILD_SETTID != 0 && is_user_address(child_tid) {
+                    *(child_tid as *mut u32) = pid as u32;
+                }
+                pid
+            }
+            None => {
+                crate::memory::deallocate_frame(kframe);
+                err(EAGAIN)
+            }
+        }
+    }
+}
+
+fn linux_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> u64 {
+    let mut pbuf = [0u8; MAX_PATH];
+    let plen = match unsafe { user_cstr(path_ptr, &mut pbuf) } {
+        Some(l) if l > 0 => l,
+        _ => return err(EFAULT),
+    };
+    let mut arg_buf = [[0u8; MAX_PATH]; 32];
+    let mut arg_len = [0usize; 32];
+    let mut argc = 0usize;
+    if argv_ptr != 0 {
+        for i in 0..32 {
+            let slot = argv_ptr + (i * 8) as u64;
+            if !unsafe { user_range_ok(slot, 8) } { return err(EFAULT); }
+            let p = unsafe { *(slot as *const u64) };
+            if p == 0 { break; }
+            let l = match unsafe { user_cstr(p, &mut arg_buf[i]) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            arg_len[i] = l;
+            argc = i + 1;
+        }
+    }
+    let mut env_buf = [[0u8; MAX_PATH]; 16];
+    let mut env_len = [0usize; 16];
+    let mut envc = 0usize;
+    if envp_ptr != 0 {
+        for i in 0..16 {
+            let slot = envp_ptr + (i * 8) as u64;
+            if !unsafe { user_range_ok(slot, 8) } { break; }
+            let p = unsafe { *(slot as *const u64) };
+            if p == 0 { break; }
+            let l = match unsafe { user_cstr(p, &mut env_buf[i]) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            env_len[i] = l;
+            envc = i + 1;
+        }
+    }
+    let mut args: [&[u8]; 32] = [b""; 32];
+    for i in 0..argc {
+        args[i] = &arg_buf[i][..arg_len[i]];
+    }
+    let mut envs: [&[u8]; 16] = [b""; 16];
+    for i in 0..envc {
+        envs[i] = &env_buf[i][..env_len[i]];
+    }
+    let resolved = match unsafe {
+        let (cc, cp, cl) = cwd_snapshot();
+        fs::resolve(cc, &cp[..cl], &pbuf[..plen])
+    } {
+        Some(r) => r,
+        None => return err(ENOENT),
+    };
+    let abs_len = resolved.path_len as usize;
+    let image = unsafe { &mut crate::loader::PROGRAM_BUF.0 };
+    let size = match fs::read(0, &resolved.path[..abs_len], 0, image) {
+        Some(n) => n,
+        None => return err(ENOENT),
+    };
+    if size < 4 || image[0..4] != *b"\x7fELF" {
+        return err(ENOEXEC);
+    }
+    let path_str = match core::str::from_utf8(&pbuf[..plen]) {
+        Ok(s) => s,
+        Err(_) => return err(EINVAL),
+    };
+    let (cr3, entry, rsp, linux) = match crate::loader::load_exec_image(
+        &image[..size], path_str, &args[..argc.max(if argc == 0 { 0 } else { argc })], &envs[..envc],
+    ) {
+        Some(v) => v,
+        None => return err(ENOEXEC),
+    };
+    crate::sched::set_current_linux_abi(linux);
+    crate::sched::replace_current_user(cr3, entry, rsp, 0);
+}
+
+fn linux_rename_bytes(old: &[u8], new: &[u8]) -> u64 {
+    unsafe {
+        let mut old_abs = [0u8; MAX_PATH];
+        let mut new_abs = [0u8; MAX_PATH];
+        let old_len = match absolute_path(old, &mut old_abs) {
+            Some(n) => n,
+            None => return err(ENOENT),
+        };
+        let new_len = match absolute_path(new, &mut new_abs) {
+            Some(n) => n,
+            None => return err(ENOENT),
+        };
+        if fs::rename(0, &old_abs[..old_len], &new_abs[..new_len]) { 0 } else { err(ENOENT) }
+    }
+}
+
+fn linux_unlinkat(path_ptr: u64, flags: u64) -> u64 {
+    let mut pbuf = [0u8; MAX_PATH];
+    let plen = match unsafe { user_cstr(path_ptr, &mut pbuf) } {
+        Some(l) if l > 0 => l,
+        _ => return err(EFAULT),
+    };
+    let num = if flags & 0x200 != 0 { SYS_RMDIR } else { SYS_UNLINK };
+    cubeos_dispatch(num, path_ptr, plen as u64, 0, 0, 0)
+}
+
+fn linux_getcwd(buf: u64, size: u64) -> u64 {
+    if buf == 0 || size == 0 {
+        return err(EINVAL);
+    }
+    let len = unsafe { CWD_PATH_LEN };
+    if len + 1 > size as usize {
+        return err(34); // ERANGE
+    }
+    if !unsafe { user_range_ok(buf, len + 1) } {
+        return err(EFAULT);
+    }
+    unsafe {
+        let dst = buf as *mut u8;
+        for i in 0..len {
+            *dst.add(i) = CWD_PATH[i];
+        }
+        *dst.add(len) = 0;
+    }
+    buf
+}
+
+fn linux_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    match num {
+        0 => cubeos_dispatch(SYS_READ, a1, a2, a3, 0, 0),               // read
+        1 => cubeos_dispatch(SYS_WRITE, a1, a2, a3, 0, 0),              // write
+        2 => linux_openat(-100, a1, a2),                                // open
+        3 => cubeos_dispatch(SYS_CLOSE, a1, 0, 0, 0, 0),                // close
+        4 => linux_stat_path(a1, a2),                                   // stat
+        5 => linux_fstat_fd(a1, a2),                                    // fstat
+        6 => linux_stat_path(a1, a2),                                   // lstat
+        7 => linux_poll(a1, a2, a3 as i64),                             // poll
+        8 => cubeos_dispatch(SYS_LSEEK, a1, a2, a3, 0, 0),              // lseek
+        9 => {                                                          // mmap
+            let addr = a1;
+            let len = a2;
+            let prot = a3;
+            let flags = a4;
+            let fd = a5 as i64;
+            let anon = flags & MAP_ANON != 0 || fd < 0;
+            if !anon {
+                return err(ENOSYS);
+            }
+            let mapped_flags = (flags & (MAP_FIXED | MAP_ANON)) | MAP_ANON;
+            cubeos_dispatch(SYS_MMAP, addr, len, prot | PROT_WRITE, mapped_flags, 0)
+        }
+        10 => 0,                                                        // mprotect (страницы уже доступны)
+        11 => cubeos_dispatch(SYS_MUNMAP, a1, a2, 0, 0, 0),             // munmap
+        12 => cubeos_dispatch(SYS_BRK, a1, 0, 0, 0, 0),                 // brk
+        13 => {                                                         // rt_sigaction
+            if a3 != 0 {
+                let zeros = [0u8; 32];
+                if !unsafe { write_user_bytes_u64(a3, &zeros) } { return err(EFAULT); }
+            }
+            0
+        }
+        14 => {                                                         // rt_sigprocmask
+            if a3 != 0 {
+                if !unsafe { write_user_bytes_u64(a3, &0u64.to_le_bytes()) } { return err(EFAULT); }
+            }
+            0
+        }
+        16 => linux_ioctl(a1, a2, a3),                                  // ioctl
+        17 => linux_pread64(a1, a2, a3, a4),                            // pread64
+        18 => linux_pwrite64(a1, a2, a3, a4),                           // pwrite64
+        19 => linux_readv(a1, a2, a3),                                  // readv
+        20 => linux_writev(a1, a2, a3),                                 // writev
+        21 => {                                                         // access
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a1, &mut pbuf) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            match unsafe { kernel_stat_path(&pbuf[..plen]) } {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        22 => cubeos_dispatch(SYS_PIPE, a1, 0, 0, 0, 0),                // pipe
+        24 => { crate::sched::tick(); 0 }                               // sched_yield
+        28 => 0,                                                        // madvise
+        32 => cubeos_dispatch(SYS_DUP, a1, 0, 0, 0, 0),                 // dup
+        33 => cubeos_dispatch(SYS_DUP2, a1, a2, 0, 0, 0),               // dup2
+        35 => cubeos_dispatch(SYS_NANOSLEEP, a1, 0, 0, 0, 0),           // nanosleep
+        36 => {                                                         // getitimer
+            let zeros = [0u8; 32];
+            if !unsafe { write_user_bytes_u64(a2, &zeros) } { return err(EFAULT); }
+            0
+        }
+        38 => 0,                                                        // setitimer
+        39 => cubeos_dispatch(SYS_GETPID, 0, 0, 0, 0, 0),               // getpid
+        56 => linux_clone(a1, a2, a3, a4, a5),                          // clone
+        57 => cubeos_dispatch(SYS_FORK, 0, 0, 0, 0, 0),                 // fork
+        58 => cubeos_dispatch(SYS_FORK, 0, 0, 0, 0, 0),                 // vfork
+        59 => linux_execve(a1, a2, a3),                                 // execve
+        60 => cubeos_dispatch(SYS_EXIT, a1, 0, 0, 0, 0),                // exit
+        61 => cubeos_dispatch(SYS_WAIT4, a1, a2, a3, 0, 0),             // wait4
+        62 => cubeos_dispatch(SYS_KILL, a1, a2, 0, 0, 0),               // kill
+        63 => linux_write_uname(a1),                                    // uname
+        72 => {                                                         // fcntl
+            let cmd = a2;
+            match cmd {
+                0 | 1 | 2 | 3 | 4 => cubeos_dispatch(SYS_FCNTL, a1, cmd, a3, 0, 0),
+                1030 => cubeos_dispatch(SYS_FCNTL, a1, 0, a3, 0, 0),    // F_DUPFD_CLOEXEC
+                5 | 6 | 7 => {                                          // F_GETLK/F_SETLK/F_SETLKW
+                    if cmd == 5 && a3 != 0 {
+                        let zeros = [0u8; 32];
+                        if !unsafe { write_user_bytes_u64(a3, &zeros) } { return err(EFAULT); }
+                    }
+                    0
+                }
+                8 | 9 | 10 | 11 => 0,                                   // F_SETOWN/F_GETOWN
+                _ => err(EINVAL),
+            }
+        }
+        73 => 0,                                                        // flock
+        74 | 75 => 0,                                                   // fsync/fdatasync
+        77 => {                                                         // ftruncate
+            let fd = a1 as usize;
+            if fd >= MAX_FD { return err(EBADF); }
+            unsafe {
+                let table = current_fds();
+                if let FdKind::Write { slot, .. } = (*table)[fd].kind {
+                    if slot < MAX_WRITE_SLOTS {
+                        WRITE_SIZE[slot] = a2 as usize;
+                        return 0;
+                    }
+                }
+            }
+            err(EINVAL)
+        }
+        78 | 217 => cubeos_dispatch(SYS_GETDENTS, a1, a2, a3, 0, 0),    // getdents/getdents64
+        79 => linux_getcwd(a1, a2),                                     // getcwd
+        80 => {                                                         // chdir
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a1, &mut pbuf) } {
+                Some(l) if l > 0 => l,
+                _ => return err(EFAULT),
+            };
+            cubeos_dispatch(SYS_CHDIR, a1, plen as u64, 0, 0, 0)
+        }
+        82 => {                                                         // rename
+            let mut oldb = [0u8; MAX_PATH];
+            let mut newb = [0u8; MAX_PATH];
+            let oldl = match unsafe { user_cstr(a1, &mut oldb) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            let newl = match unsafe { user_cstr(a2, &mut newb) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            linux_rename_bytes(&oldb[..oldl], &newb[..newl])
+        }
+        83 => {                                                         // mkdir
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a1, &mut pbuf) } {
+                Some(l) if l > 0 => l,
+                _ => return err(EFAULT),
+            };
+            cubeos_dispatch(SYS_MKDIR, a1, plen as u64, a2, 0, 0)
+        }
+        84 => {                                                         // rmdir
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a1, &mut pbuf) } {
+                Some(l) if l > 0 => l,
+                _ => return err(EFAULT),
+            };
+            cubeos_dispatch(SYS_RMDIR, a1, plen as u64, 0, 0, 0)
+        }
+        85 => linux_openat(-100, a1, O_CREAT | O_WRONLY | O_TRUNC),     // creat
+        87 => {                                                         // unlink
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a1, &mut pbuf) } {
+                Some(l) if l > 0 => l,
+                _ => return err(EFAULT),
+            };
+            cubeos_dispatch(SYS_UNLINK, a1, plen as u64, 0, 0, 0)
+        }
+        89 => err(EINVAL),                                              // readlink
+        90 | 91 | 92 | 93 | 94 | 268 => 0,                              // chmod/chown/fchmodat
+        95 => 0o22,                                                     // umask
+        96 => linux_gettimeofday(a1, a2),                               // gettimeofday
+        97 => linux_getrlimit(a1, a2),                                  // getrlimit
+        98 => {                                                         // getrusage
+            let zeros = [0u8; 144];
+            if a2 != 0 && !unsafe { write_user_bytes_u64(a2, &zeros) } { return err(EFAULT); }
+            0
+        }
+        102 | 104 | 107 | 108 => 0,                                     // getuid/getgid/geteuid/getegid
+        109 | 105 | 106 | 112 | 113 | 114 => 0,                         // set*id/pgid/setsid
+        110 => cubeos_dispatch(SYS_GETPPID, 0, 0, 0, 0, 0),             // getppid
+        111 => crate::sched::current_pid(),                             // getpgrp
+        121 => crate::sched::current_pid(),                             // getpgid
+        131 => {                                                         // sigaltstack
+            if a2 != 0 {
+                let zeros = [0u8; 24];
+                if !unsafe { write_user_bytes_u64(a2, &zeros) } { return err(EFAULT); }
+            }
+            0
+        }
+        135 => 0,                                                       // personality
+        157 => 0,                                                       // prctl
+        158 => linux_arch_prctl(a1, a2),                                // arch_prctl
+        160 => 0,                                                       // setrlimit
+        186 => crate::sched::current_pid(),                             // gettid
+        200 | 234 => cubeos_dispatch(SYS_KILL, a1, a2, 0, 0, 0),        // tkill/tgkill
+        201 => {                                                         // time
+            let sec = (crate::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) / 100) as i64;
+            if a1 != 0 && !unsafe { write_user_bytes_u64(a1, &sec.to_le_bytes()) } { return err(EFAULT); }
+            sec as u64
+        }
+        202 => cubeos_dispatch(SYS_FUTEX, a1, a2, a3, 0, 0),            // futex
+        203 => 0,                                                       // sched_setaffinity
+        204 => {                                                         // sched_getaffinity
+            if a3 != 0 {
+                let mask = 1u64;
+                let n = (a2 as usize).min(8);
+                if n == 0 { return err(EINVAL); }
+                if !unsafe { write_user_bytes_u64(a3, &mask.to_le_bytes()[..n]) } { return err(EFAULT); }
+                return 8;
+            }
+            err(EFAULT)
+        }
+        218 => crate::sched::current_pid(),                             // set_tid_address
+        221 => 0,                                                       // fadvise64
+        228 => cubeos_dispatch(SYS_CLOCK_GETTIME, a1, a2, 0, 0, 0),     // clock_gettime
+        229 => {                                                         // clock_getres
+            if a2 != 0 {
+                let ts = TimeSpec { tv_sec: 0, tv_nsec: 10_000_000 };
+                let b = unsafe { core::slice::from_raw_parts(&ts as *const TimeSpec as *const u8, core::mem::size_of::<TimeSpec>()) };
+                if !unsafe { write_user_bytes_u64(a2, b) } { return err(EFAULT); }
+            }
+            0
+        }
+        230 => cubeos_dispatch(SYS_NANOSLEEP, a3, 0, 0, 0, 0),          // clock_nanosleep
+        231 => cubeos_dispatch(SYS_EXIT, a1, 0, 0, 0, 0),               // exit_group
+        257 => linux_openat(a1 as i64, a2, a3),                         // openat
+        258 => {                                                         // mkdirat
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a2, &mut pbuf) } {
+                Some(l) if l > 0 => l,
+                _ => return err(EFAULT),
+            };
+            cubeos_dispatch(SYS_MKDIR, a2, plen as u64, a3, 0, 0)
+        }
+        262 => {                                                         // newfstatat
+            let flags = a4;
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a2, &mut pbuf) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            if plen == 0 && flags & 0x1000 != 0 {
+                return linux_fstat_fd(a1, a3);
+            }
+            linux_stat_path(a2, a3)
+        }
+        263 => linux_unlinkat(a2, a3),                                  // unlinkat
+        264 => {                                                         // renameat
+            let mut oldb = [0u8; MAX_PATH];
+            let mut newb = [0u8; MAX_PATH];
+            let oldl = match unsafe { user_cstr(a2, &mut oldb) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            let newl = match unsafe { user_cstr(a4, &mut newb) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            linux_rename_bytes(&oldb[..oldl], &newb[..newl])
+        }
+        267 => err(EINVAL),                                             // readlinkat
+        269 => {                                                         // faccessat
+            let mut pbuf = [0u8; MAX_PATH];
+            let plen = match unsafe { user_cstr(a2, &mut pbuf) } {
+                Some(l) => l,
+                None => return err(EFAULT),
+            };
+            match unsafe { kernel_stat_path(&pbuf[..plen]) } {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        271 => {                                                         // ppoll
+            let timeout_ms = if a3 != 0 {
+                let mut b = [0u8; 16];
+                if !unsafe { copy_user_bytes(a3, &mut b).is_some() } { return err(EFAULT); }
+                let sec = i64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
+                let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]));
+                (sec * 1000 + nsec / 1_000_000).max(0)
+            } else {
+                -1
+            };
+            linux_poll(a1, a2, timeout_ms)
+        }
+        273 => 0,                                                       // set_robust_list
+        274 => {                                                         // get_robust_list
+            if a2 != 0 {
+                let zeros = [0u8; 8];
+                if !unsafe { write_user_bytes_u64(a2, &zeros) } { return err(EFAULT); }
+            }
+            0
+        }
+        280 => 0,                                                       // utimensat
+        291 => err(ENOSYS),                                             // epoll_create1
+        293 => cubeos_dispatch(SYS_PIPE, a1, 0, 0, 0, 0),               // pipe2
+        302 => linux_prlimit(a2, a3, a4),                               // prlimit64
+        309 => {                                                         // getcpu
+            if a1 != 0 { let _ = unsafe { write_user_bytes_u64(a1, &0u32.to_le_bytes()) }; }
+            if a2 != 0 { let _ = unsafe { write_user_bytes_u64(a2, &0u32.to_le_bytes()) }; }
+            0
+        }
+        318 => linux_getrandom(a1, a2, a3),                             // getrandom
+        324 => 0,                                                       // membarrier
+        332 | 334 | 435 | 436 | 437 | 439 => err(ENOSYS),               // statx/rseq/clone3/...
+        _ => {
+            crate::serial::send_string("[LINUX] unknown syscall=");
+            print_u64(num);
+            crate::serial::send_string("\n");
+            err(ENOSYS)
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    if crate::sched::current_linux_abi() {
+        linux_dispatch(num, a1, a2, a3, a4, a5)
+    } else {
+        cubeos_dispatch(num, a1, a2, a3, a4, a5)
     }
 }
