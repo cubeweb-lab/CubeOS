@@ -3,7 +3,7 @@ pub mod runqueue;
 pub mod timeshare;
 pub mod context;
 
-pub use task::{Task, State, Qos};
+pub use task::{Task, State, Qos, UserRegs};
 use runqueue::{RunQueue, MAX_TASKS};
 use timeshare::TimeshareState;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +20,18 @@ static mut KERNEL_CR3: u64 = 0;
 pub static mut USER_RSP_GLOBAL: u64 = 0;
 #[no_mangle]
 pub static mut USER_RIP_GLOBAL: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_RBX: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_RBP: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_R12: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_R13: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_R14: u64 = 0;
+#[no_mangle]
+pub static mut ENTRY_R15: u64 = 0;
 
 pub fn init() {
     unsafe {
@@ -35,6 +47,7 @@ pub fn init() {
             ppid: 0, exit_code: 0,
             sig_pending: 0, sig_mask: 0, sig_handlers: [0; 32],
             name: *b"idle\0\0\0\0\0\0\0\0\0\0\0\0",
+            fs_base: 0, linux_abi: false, regs: UserRegs::zero(),
         };
         RQ.tasks[0] = idle;
         RQ.count = 1;
@@ -124,7 +137,7 @@ pub fn spawn_user(
 
 /// Naked trampoline: переключает в Ring 3 через iretq.
 #[unsafe(naked)]
-extern "C" fn user_entry_trampoline() -> ! {
+pub(crate) extern "C" fn user_entry_trampoline() -> ! {
     core::arch::naked_asm!(
         "mov rax, [rip + {user_rsp}]",
 
@@ -133,6 +146,12 @@ extern "C" fn user_entry_trampoline() -> ! {
         "push 0x202",
         "push 0x1B",
         "push qword ptr [rip + {user_rip}]",
+        "mov rbx, [rip + {reg_rbx}]",
+        "mov rbp, [rip + {reg_rbp}]",
+        "mov r12, [rip + {reg_r12}]",
+        "mov r13, [rip + {reg_r13}]",
+        "mov r14, [rip + {reg_r14}]",
+        "mov r15, [rip + {reg_r15}]",
         "xor eax, eax",
         // в Linux ABI rdx на входе это rtld_fini, для статики там ноль
         "xor edx, edx",
@@ -140,6 +159,12 @@ extern "C" fn user_entry_trampoline() -> ! {
 
         user_rsp = sym USER_RSP_GLOBAL,
         user_rip = sym USER_RIP_GLOBAL,
+        reg_rbx = sym ENTRY_RBX,
+        reg_rbp = sym ENTRY_RBP,
+        reg_r12 = sym ENTRY_R12,
+        reg_r13 = sym ENTRY_R13,
+        reg_r14 = sym ENTRY_R14,
+        reg_r15 = sym ENTRY_R15,
     );
 }
 
@@ -224,6 +249,13 @@ pub fn tick() {
             crate::syscall::set_kernel_rsp(kernel_top);
             USER_RSP_GLOBAL = task.user_rsp;
             USER_RIP_GLOBAL = task.user_rip;
+            ENTRY_RBX = task.regs.rbx;
+            ENTRY_RBP = task.regs.rbp;
+            ENTRY_R12 = task.regs.r12;
+            ENTRY_R13 = task.regs.r13;
+            ENTRY_R14 = task.regs.r14;
+            ENTRY_R15 = task.regs.r15;
+            set_fs_base(task.fs_base);
         }
 
         context::context_switch(
@@ -282,6 +314,90 @@ pub fn current_pid() -> u64 {
 
 pub fn current_cr3() -> u64 {
     unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].cr3 }
+}
+
+const IA32_FS_BASE: u32 = 0xC0000100;
+
+unsafe fn set_fs_base(base: u64) {
+    let lo = base as u32;
+    let hi = (base >> 32) as u32;
+    asm!("wrmsr", in("ecx") IA32_FS_BASE, in("eax") lo, in("edx") hi);
+}
+
+pub fn current_fs_base() -> u64 {
+    unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].fs_base }
+}
+
+pub fn set_current_fs_base(base: u64) {
+    unsafe {
+        RQ.tasks[CURRENT.load(Ordering::Relaxed)].fs_base = base;
+        set_fs_base(base);
+    }
+}
+
+pub fn current_linux_abi() -> bool {
+    unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].linux_abi }
+}
+
+pub fn set_task_linux_abi(pid: u64, value: bool) {
+    if let Some(slot) = pid_to_slot(pid) {
+        unsafe { RQ.tasks[slot].linux_abi = value; }
+    }
+}
+
+pub fn set_current_linux_abi(value: bool) {
+    unsafe { RQ.tasks[CURRENT.load(Ordering::Relaxed)].linux_abi = value; }
+}
+
+pub fn set_task_fs_base(pid: u64, base: u64) {
+    if let Some(slot) = pid_to_slot(pid) {
+        unsafe { RQ.tasks[slot].fs_base = base; }
+    }
+}
+
+pub fn set_task_regs(pid: u64, regs: UserRegs) {
+    if let Some(slot) = pid_to_slot(pid) {
+        unsafe { RQ.tasks[slot].regs = regs; }
+    }
+}
+
+pub fn inherit_user_state(pid: u64, parent_slot: usize) {
+    if let Some(slot) = pid_to_slot(pid) {
+        unsafe {
+            RQ.tasks[slot].fs_base = RQ.tasks[parent_slot].fs_base;
+            RQ.tasks[slot].linux_abi = RQ.tasks[parent_slot].linux_abi;
+        }
+    }
+}
+
+/// заменяет текущий пользовательский образ и переходит в ring 3 по новой точке входа
+pub fn replace_current_user(cr3: u64, entry: u64, rsp: u64, fs_base: u64) -> ! {
+    unsafe {
+        let cur = CURRENT.load(Ordering::Relaxed);
+        let old_cr3 = RQ.tasks[cur].cr3;
+        RQ.tasks[cur].cr3 = cr3;
+        RQ.tasks[cur].user_rip = entry;
+        RQ.tasks[cur].user_rsp = rsp;
+        RQ.tasks[cur].fs_base = fs_base;
+        let kernel_top = RQ.tasks[cur].stack_base + (RQ.tasks[cur].stack_pages as u64) * 4096;
+        crate::tss::set_rsp0(kernel_top);
+        crate::syscall::set_kernel_rsp(kernel_top);
+        RQ.tasks[cur].regs = UserRegs::zero();
+        USER_RSP_GLOBAL = rsp;
+        USER_RIP_GLOBAL = entry;
+        ENTRY_RBX = 0;
+        ENTRY_RBP = 0;
+        ENTRY_R12 = 0;
+        ENTRY_R13 = 0;
+        ENTRY_R14 = 0;
+        ENTRY_R15 = 0;
+        asm!("mov cr3, {}", in(reg) cr3);
+        set_fs_base(fs_base);
+        if old_cr3 != KERNEL_CR3 && old_cr3 != 0 {
+            crate::vmm::destroy_pml4(old_cr3);
+        }
+        user_entry_trampoline();
+    }
 }
 
 

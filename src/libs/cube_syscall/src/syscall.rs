@@ -233,6 +233,11 @@ pub fn execve(path: &[u8]) -> isize {
     syscall2(SYS_EXECVE, path.as_ptr() as usize, path.len()) as isize
 }
 
+/// Заменяет текущий процесс с передачей argv (массив указателей, завершённый NULL)
+pub fn execve_argv(path: &[u8], argv: *const *const u8) -> isize {
+    syscall3(SYS_EXECVE, path.as_ptr() as usize, path.len(), argv as usize) as isize
+}
+
 
 pub fn waitpid(pid: isize, status: Option<&mut i32>, options: usize) -> isize {
     let status_ptr = match status {

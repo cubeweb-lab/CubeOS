@@ -661,7 +661,7 @@ pub extern "C" fn fork() -> i32 {
 
 /// Заменяет текущий процесс новым исполняемым файлом по пути `path`
 #[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn execv(path: *const u8, _argv: *const *const u8) -> i32 {
+pub unsafe extern "C" fn execv(path: *const u8, argv: *const *const u8) -> i32 {
     if path.is_null() {
         set_errno(EFAULT);
         return -1;
@@ -669,7 +669,7 @@ pub unsafe extern "C" fn execv(path: *const u8, _argv: *const *const u8) -> i32 
 
     let len = strlen(path);
     let slice = core::slice::from_raw_parts(path, len);
-    check_syscall(cube_syscall::execve(slice)) as i32
+    check_syscall(cube_syscall::execve_argv(slice, argv)) as i32
 }
 
 
