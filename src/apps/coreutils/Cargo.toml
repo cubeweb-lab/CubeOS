@@ -1,0 +1,17 @@
+[package]
+name = "coreutils"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cube_syscall = { path = "../../libs/cube_syscall" }
+qlibc = { path = "../../libs/qlibc" }
+libm = { package = "cube_libm", path = "../../libs/libm" }
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

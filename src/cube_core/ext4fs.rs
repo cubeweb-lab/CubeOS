@@ -318,6 +318,11 @@ pub fn write_file(path: &[u8], data: &[u8]) -> bool {
         return false;
     };
     with_fs(|ext4| {
+        let (parent_path, _) = split_parent(text);
+        let parent = open_inode(ext4, parent_path)?;
+        if !ext4.get_inode_ref(parent).inode.is_dir() {
+            return None;
+        }
         let mut parent = ROOT_INODE;
         let mut name_off = 0;
         let inode = ext4
@@ -347,7 +352,23 @@ pub fn mkdir(path: &[u8]) -> bool {
     let Ok(text) = str::from_utf8(&buf[..len]) else {
         return false;
     };
-    with_fs(|ext4| ext4.dir_mk(text).is_ok()).unwrap_or(false)
+    with_fs(|ext4| {
+        if text.is_empty() || open_inode(ext4, text).is_some() {
+            return None;
+        }
+        let (parent_path, name) = split_parent(text);
+        if name.is_empty() {
+            return None;
+        }
+        let parent = open_inode(ext4, parent_path)?;
+        if !ext4.get_inode_ref(parent).inode.is_dir() {
+            return None;
+        }
+        ext4.create(parent, name, InodeFileType::S_IFDIR.bits()).ok()?;
+        Some(())
+    })
+    .flatten()
+    .is_some()
 }
 
 pub fn unlink(path: &[u8]) -> bool {
